@@ -19,7 +19,7 @@ const MAX_CHART_PTS = 60;
 
 const STATUS_LABELS = {
   running: 'Corriendo', exited: 'Detenido', paused: 'Pausado',
-  restarting: 'Reiniciando', dead: 'Muerto', created: 'Creado',
+  restarting: 'Reiniciando', dead: 'Muerto', created: 'Creado', finished: 'Finalizado',
 };
 const STATUS_CLASS = {
   running: 's-running', exited: 's-exited', dead: 's-exited',
@@ -1438,7 +1438,7 @@ function requestNotifPermission() {
 function checkContainerAlerts(list) {
   list.forEach(c => {
     const prev = prevContainerStates[c.id];
-    if (prev === 'running' && c.status !== 'running') {
+    if (prev === 'running' && c.status !== 'running' && !c.finalizado) {
       fireNotif(`Contenedor caído: ${c.name}`, `Estado: ${STATUS_LABELS[c.status] || c.status}`);
     }
   });
@@ -1545,20 +1545,25 @@ async function loadHostStats() {
 // ── Rendering ──────────────────────────────────────────────────────────────
 function renderSummary() {
   const c = data.containers;
-  const running = c.filter(x => x.status === 'running').length;
+  const { running, expected, finished } = countStates(c);
   const unusedImgs = data.images.filter(i => !i.used_by.length).length;
   const unusedVols = data.volumes.filter(v => !v.used_by.length).length;
-  const card = (label, value, sub, { cls = '', view = '' } = {}) => {
+  const card = (label, value, sub, { cls = '', view = '', unused = 0 } = {}) => {
+    // Dos destinos en una tarjeta: un enlace no puede ir dentro de otro.
+    if (unused) {
+      return `<div class="sum-card sum-split ${cls}"><a class="sum-main" href="#/${view}"><div class="sum-val">${value}</div><div class="sum-label">${label}</div></a>` +
+        `<a class="sum-sub sum-unused" href="#/limpieza" title="Ir a Limpieza, que lista los que llevan más días sin usar">${unused} sin usar</a></div>`;
+    }
     const body = `<div class="sum-val">${value}</div><div class="sum-label">${label}</div><div class="sum-sub">${sub}</div>`;
     return view ? `<a class="sum-card ${cls}" href="#/${view}">${body}</a>` : `<div class="sum-card ${cls}">${body}</div>`;
   };
   q('summary').innerHTML =
-    card('Contenedores', `${running}<small>/${c.length}</small>`, 'corriendo / total', { cls: running === c.length ? '' : 'warn' }) +
+    card('Contenedores', `${running}<small>/${expected}</small>`, 'corriendo / total' + (finished ? ` · ${plural(finished, 'finalizado', 'finalizados')}` : ''), { cls: running === expected ? '' : 'warn' }) +
     card('Stacks', new Set(c.map(x => x.project).filter(Boolean)).size, 'proyectos compose') +
-    card('Imágenes', data.images.length, `${unusedImgs} sin usar`, { view: 'imagenes' }) +
-    card('Volúmenes', data.volumes.length, `${unusedVols} sin usar`, { view: 'volumenes' }) +
+    card('Imágenes', data.images.length, '0 sin usar', { view: 'imagenes', unused: unusedImgs }) +
+    card('Volúmenes', data.volumes.length, '0 sin usar', { view: 'volumenes', unused: unusedVols }) +
     card('Redes', data.networks.length, 'definidas', { view: 'redes' });
-  q('nav-contenedores').textContent = `${running}/${c.length}`;
+  q('nav-contenedores').textContent = `${running}/${expected}`;
   q('nav-imagenes').textContent = data.images.length;
   q('nav-volumenes').textContent = data.volumes.length;
   q('nav-redes').textContent = data.networks.length;
@@ -1638,7 +1643,24 @@ function groupByOwner(items, fallbackKey) {
 
 function plural(n, one, many) { return `${n} ${n === 1 ? one : many}`; }
 
-const HEALTH_LABELS = { healthy: 'Sano', unhealthy: 'Con fallos', starting: 'Comprobando' };
+// Los de un solo uso que ya terminaron bien no son contenedores caídos: ni salen
+// en rojo ni cuentan en el total que debería estar en marcha.
+function stateOf(c) { return c.finalizado ? 'finished' : c.status; }
+
+function countStates(list) {
+  const finished = list.filter(c => c.finalizado).length;
+  return { running: list.filter(c => c.status === 'running').length, expected: list.length - finished, finished };
+}
+
+function groupStateHtml(items) {
+  const { running, expected, finished } = countStates(items);
+  const done = finished ? plural(finished, 'finalizado', 'finalizados') : '';
+  if (!expected) return `<span class="status-dot s-other">${done}</span>`;
+  const cls = running === expected ? 's-running' : running ? 's-paused' : 's-exited';
+  return `<span class="status-dot ${cls}">${running}/${expected} corriendo</span>${done && ` · ${done}`}`;
+}
+
+const HEALTH_LABELS = { healthy: 'Sano', starting: 'Comprobando' };
 
 // Sin el digest: ocupa toda la columna y el valor completo ya sale en el title.
 function shortImage(ref) {
@@ -1651,12 +1673,16 @@ const PROTECTED_BLOCKED_OPS = new Set(['stop', 'pause', 'remove']);
 function containerRow(c) {
   const isRunning = c.status === 'running';
   const isPaused = c.status === 'paused';
-  const cls = STATUS_CLASS[c.status] || 's-other';
-  const label = STATUS_LABELS[c.status] || c.status;
-  const health = c.health
-    ? `<div class="cell-sub health health-${esc(c.health)}" title="Healthcheck: ${esc(c.health)}">${esc(HEALTH_LABELS[c.health] || c.health)}</div>` : '';
-  const faultsBtn = c.health === 'unhealthy'
-    ? `<button class="btn-xs btn-red faults-btn" onclick="openFaults('${c.id}','${esc(c.name)}')">Ver fallos</button>` : '';
+  const state = stateOf(c);
+  const cls = STATUS_CLASS[state] || 's-other';
+  const label = STATUS_LABELS[state] || state;
+  // Con fallos, el botón ocupa el sitio del texto: en otra línea la fila crecería.
+  const health = c.health === 'unhealthy'
+    ? `<button class="btn-xs btn-red faults-btn" title="Healthcheck: unhealthy" onclick="openFaults('${c.id}','${esc(c.name)}')">Ver fallos</button>`
+    : c.health
+    ? `<span class="health-${esc(c.health)}" title="Healthcheck: ${esc(c.health)}">${esc(HEALTH_LABELS[c.health] || c.health)}</span>` : '';
+  const uptime = isRunning ? `<span class="uptime" id="mup-${c.id}">${uptimeHtml(c.id)}</span>` : '';
+  const stateSub = health || uptime ? `<div class="cell-sub health">${health}${uptime}</div>` : '';
 
   // Docker publica el mismo puerto una vez por familia IP (v4 y v6): deduplicamos
   const portEntries = [...new Map(
@@ -1711,10 +1737,10 @@ function containerRow(c) {
       ? `<span class="cell-lock" title="Es la entrada a esta web: no se puede detener, pausar ni eliminar desde aquí">${svgIcon('lock')}protegido</span>` : '');
   const service = tags ? `<div class="cell-sub">${tags}</div>` : '';
 
-  return `<tr data-name="${esc((c.name + ' ' + (c.project || '') + ' ' + c.image).toLowerCase())}" data-state="${isRunning ? 'running' : 'stopped'}" data-group="${esc(containerGroup(c))}">
+  return `<tr data-name="${esc((c.name + ' ' + (c.project || '') + ' ' + c.image).toLowerCase())}" data-state="${isRunning || c.finalizado ? state : 'stopped'}" data-group="${esc(containerGroup(c))}">
     <td title="${esc(c.name)}"><span class="mono cell-name">${esc(c.name)}</span>${service}</td>
     <td title="${esc(c.image)}"><span class="mono dim">${esc(shortImage(c.image))}</span></td>
-    <td><span class="status-dot ${cls}">${label}</span>${health}${faultsBtn}</td>
+    <td><span class="status-dot ${cls}">${label}</span>${stateSub}</td>
     <td>${ports}</td>
     <td>${statsCell}</td>
     <td class="col-actions"><div class="actions actions-grid">${acts}</div></td>
@@ -1723,8 +1749,90 @@ function containerRow(c) {
 
 function containerGroup(c) { return groupKeyOf(c); }
 
+// ── Orden de la tabla ──────────────────────────────────────────────────────
+// Se ordenan los contenedores dentro de su grupo y los grupos entre sí (por la
+// suma de su consumo): mezclarlos rompería la agrupación por stack.
+const SORT_KEYS = ['name', 'cpu', 'mem'];
+let containerSort = loadContainerSort();
+
+function loadContainerSort() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('dm-sort'));
+    if (SORT_KEYS.includes(saved?.key)) return { key: saved.key, desc: !!saved.desc };
+  } catch (_) {}
+  return { key: 'name', desc: false };
+}
+
+function sortContainers(key) {
+  // Primer clic: A-Z en el nombre y de mayor a menor en los consumos.
+  const desc = containerSort.key === key ? !containerSort.desc : key !== 'name';
+  containerSort = { key, desc };
+  try { localStorage.setItem('dm-sort', JSON.stringify(containerSort)); } catch (_) {}
+  paintContainers();
+}
+
+function paintSortHeaders() {
+  const dir = containerSort.desc ? 'descending' : 'ascending';
+  document.querySelectorAll('#containers-table th[data-sort]').forEach(th => {
+    const keys = th.dataset.sort.split(' ');
+    if (keys.includes(containerSort.key)) th.setAttribute('aria-sort', dir); else th.removeAttribute('aria-sort');
+    th.querySelectorAll('.th-sort').forEach((btn, i) => btn.classList.toggle('active', keys[i] === containerSort.key));
+  });
+}
+
+// Suma del consumo conocido de los que están en marcha; null si no hay ninguno.
+function usageOf(items, metric) {
+  const values = items.filter(c => c.status === 'running').map(c => miniStats.get(c.id)?.[metric]).filter(v => v != null);
+  return values.length ? values.reduce((total, v) => total + v, 0) : null;
+}
+
+// Compara por consumo, con los que no tienen medición siempre al final.
+function compareUsage(a, b) {
+  const va = usageOf(a, containerSort.key), vb = usageOf(b, containerSort.key);
+  if (va == null || vb == null) return (va == null) - (vb == null);
+  return containerSort.desc ? vb - va : va - vb;
+}
+
+// Grupos en el orden elegido: [[clave, contenedores], ...]. El nombre desempata.
+function sortedGroups(list) {
+  const groups = new Map();
+  [...list].sort((a, b) => a.name.localeCompare(b.name)).forEach(c => {
+    const k = groupKeyOf(c);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(c);
+  });
+  const entries = [...groups].sort(([a], [b]) => groupTitleOf(a).localeCompare(groupTitleOf(b)));
+  if (containerSort.key === 'name') {
+    if (containerSort.desc) entries.reverse().forEach(([, items]) => items.reverse());
+    return entries;
+  }
+  entries.forEach(([, items]) => items.sort((a, b) => compareUsage([a], [b])));
+  return entries.sort(([, a], [, b]) => compareUsage(a, b));
+}
+
+// Total del stack. Solo con todas las mediciones: una suma a medias engaña. Con
+// el grupo plegado no se consulta el consumo, así que tampoco se enseña.
+function groupUsageHtml(key, items) {
+  const running = items.filter(c => c.status === 'running');
+  if (collapsed[key] || running.length < 2) return '';
+  if (!running.every(c => { const s = miniStats.get(c.id); return s?.cpu != null && s?.mem != null; })) return '';
+  return ` · CPU <b>${usageOf(items, 'cpu').toFixed(2)}%</b> · RAM <b>${fmtBytes(usageOf(items, 'mem'))}</b>`;
+}
+
+function paintGroupUsage(key) {
+  const el = document.getElementById(`gstat-${key}`);
+  if (el) el.innerHTML = groupUsageHtml(key, data.containers.filter(c => groupKeyOf(c) === key));
+}
+
 function renderContainers(list) {
   data.containers = list;
+  paintContainers();
+  refreshMiniStats();
+}
+
+function paintContainers() {
+  const list = data.containers;
+  paintSortHeaders();
   q('container-count').textContent = `${list.length} total`;
   if (!list.length) {
     q('containers-body').innerHTML = '<tr><td colspan="6" class="empty">Sin contenedores</td></tr>';
@@ -1732,33 +1840,18 @@ function renderContainers(list) {
   }
 
   rebuildGroupTitles();
-  const groups = new Map();
-  [...list].sort((a, b) => a.name.localeCompare(b.name)).forEach(c => {
-    const k = groupKeyOf(c);
-    if (!groups.has(k)) groups.set(k, []);
-    groups.get(k).push(c);
-  });
-
-  const meta = items => {
-    const up = items.filter(c => c.status === 'running').length;
-    const cls = up === items.length ? 's-running' : up ? 's-paused' : 's-exited';
-    return `<span class="status-dot ${cls}">${up}/${items.length} corriendo</span>`;
-  };
-
   let html = '';
-  [...groups.keys()].sort((a, b) => groupTitleOf(a).localeCompare(groupTitleOf(b))).forEach(key => {
-    const items = groups.get(key);
+  sortedGroups(list).forEach(([key, items]) => {
     const k = esc(key);
     const bulk = items.length < 2 ? '' :
       `<button class="btn-xs btn-green" onclick="groupAction(this.dataset.k,'start')" data-k="${k}" title="Iniciar todos">${svgIcon('play')}Iniciar</button>` +
       `<button class="btn-xs btn-yellow" onclick="groupAction(this.dataset.k,'restart')" data-k="${k}" title="Reiniciar todos">${svgIcon('refresh')}Reiniciar</button>` +
       `<button class="btn-xs btn-red" onclick="groupAction(this.dataset.k,'stop')" data-k="${k}" title="Detener todos">${svgIcon('stop')}Detener</button>`;
-    html += groupRow(key, groupTitleOf(key), `${plural(items.length, 'contenedor', 'contenedores')} · ${meta(items)}`, 6, bulk);
+    html += groupRow(key, groupTitleOf(key), `${plural(items.length, 'contenedor', 'contenedores')} · ${groupStateHtml(items)}<span id="gstat-${k}">${groupUsageHtml(key, items)}</span>`, 6, bulk);
     if (!collapsed[key]) html += items.map(containerRow).join('');
   });
   q('containers-body').innerHTML = html;
 
-  refreshMiniStats();
   filterContainers();
 }
 
@@ -1772,11 +1865,29 @@ function miniStatsHtml(id) {
   return `<b>${s.cpu != null ? `${s.cpu.toFixed(2)}%` : '—'}</b><span>${s.mem != null ? fmtBytes(s.mem) : '—'}</span>`;
 }
 
+// Compacto, en la unidad mayor: va en la misma línea que la salud y la fila no crece.
+function shortUptime(secs) {
+  if (secs < 60) return `${secs} s`;
+  if (secs < 3600) return `${Math.floor(secs / 60)} min`;
+  if (secs < 86400) return `${Math.floor(secs / 3600)} h`;
+  return `${Math.floor(secs / 86400)} d`;
+}
+
+function uptimeHtml(id) {
+  const s = miniStats.get(id);
+  if (s?.uptime == null) return '';
+  const restarts = s.restarts
+    ? `<span class="restarts" title="${plural(s.restarts, 'reinicio automático', 'reinicios automáticos')} de Docker">${svgIcon('refresh')}${s.restarts}</span>` : '';
+  return `<span title="Tiempo encendido">${shortUptime(s.uptime)}</span>${restarts}`;
+}
+
 // Una petición por contenedor: solo con la tabla a la vista.
-function refreshMiniStats() {
+async function refreshMiniStats() {
   if (currentView !== 'contenedores') return;
-  data.containers.filter(c => c.status === 'running' && !collapsed[containerGroup(c)])
-      .forEach(c => loadMiniStats(c.id));
+  await Promise.all(data.containers.filter(c => c.status === 'running' && !collapsed[containerGroup(c)])
+      .map(c => loadMiniStats(c)));
+  // Al final y no con cada respuesta: las filas no deben bailar mientras llegan.
+  if (containerSort.key !== 'name') paintContainers();
 }
 
 async function groupAction(key, op) {
@@ -1798,7 +1909,8 @@ async function groupAction(key, op) {
   setTimeout(loadContainers, 800);
 }
 
-async function loadMiniStats(id) {
+async function loadMiniStats(c) {
+  const id = c.id;
   try {
     const res = await fetch(`/api/containers/${id}/stats_once`);
     if (!res.ok) return;
@@ -1807,10 +1919,14 @@ async function loadMiniStats(id) {
     const last = miniStats.get(id);
     const cpu = d.cpu_pct ?? last?.cpu;
     const mem = d.mem_usage ?? last?.mem;
-    if (cpu == null && mem == null) return;
-    miniStats.set(id, { cpu, mem });
+    const uptime = d.uptime_seconds ?? last?.uptime;
+    if (cpu == null && mem == null && uptime == null) return;
+    miniStats.set(id, { cpu, mem, uptime, restarts: d.restart_count ?? last?.restarts });
     const el = document.getElementById(`mstat-${id}`);
     if (el) el.innerHTML = miniStatsHtml(id);
+    const up = document.getElementById(`mup-${id}`);
+    if (up) up.innerHTML = uptimeHtml(id);
+    paintGroupUsage(containerGroup(c));
   } catch (_) {}
 }
 

@@ -183,6 +183,7 @@
               <option value="">Todos</option>
               <option value="running">Corriendo</option>
               <option value="stopped">Detenidos</option>
+              <option value="finished">Finalizados</option>
             </select>
             <input id="filter-input" class="filter-input" type="search" placeholder="Filtrar..." aria-label="Filtrar contenedores" oninput="filterContainers()" />
           </div>
@@ -190,11 +191,11 @@
             <table id="containers-table">
               <thead>
                 <tr>
-                  <th>Nombre</th>
+                  <th data-sort="name"><button class="th-sort" onclick="sortContainers('name')">Nombre</button></th>
                   <th>Imagen</th>
                   <th>Estado</th>
                   <th>Puertos</th>
-                  <th>CPU / RAM</th>
+                  <th data-sort="cpu mem"><button class="th-sort" onclick="sortContainers('cpu')">CPU</button> / <button class="th-sort" onclick="sortContainers('mem')">RAM</button></th>
                   <th class="col-actions">Acciones</th>
                 </tr>
               </thead>
@@ -354,6 +355,7 @@
               <div class="map-bar">
                 <button id="map-back" type="button" class="btn-xs" onclick="mapBack()">Atrás</button>
                 <button id="map-home" type="button" class="btn-xs" onclick="mapHome()">Vista general</button>
+                <select id="map-stack" class="form-input map-stack" aria-label="Grupo de contenedores" onchange="focusMap(this.value || null)"></select>
                 <strong id="map-where" class="map-where" aria-live="polite"></strong>
                 <button type="button" class="btn-xs" aria-label="Alejar" title="Alejar" onclick="zoomMap(1.3)">&minus;</button>
                 <button type="button" class="btn-xs" aria-label="Acercar" title="Acercar" onclick="zoomMap(1 / 1.3)">+</button>

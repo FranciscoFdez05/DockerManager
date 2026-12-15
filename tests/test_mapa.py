@@ -134,3 +134,58 @@ def test_el_panel_avisa_si_recorta_conexiones():
     panel = evaluar("renderMapFocusPanel()", filas, focus="c:web")
     assert "200 más recientes de 250" in panel
     assert panel.count("map-jump") == 200
+
+
+CONTENEDORES = [{"name": n, "status": "running", "project": p} for n, p in (
+    ("tienda-web", "tienda"), ("base", "tienda"), ("blog", "blog"))]
+GRUPO = "g:grp:tienda"
+
+
+def evaluarGrupo(expresion: str, filas: list[dict], **estado: object) -> object:
+    """Como ``evaluar``, con los contenedores cargados también en app.js, que forma los grupos."""
+    cargar = "data.containers = map.containers; rebuildGroupTitles();"
+    return evaluar(f"{cargar} {expresion}", filas, containers=CONTENEDORES, **{"focus": GRUPO, **estado})
+
+
+def test_los_grupos_son_los_stacks_y_un_contenedor_borrado_va_por_su_nombre():
+    filas = [fila("tienda-vieja", "8.8.8.8"), fila("servidor", "8.8.8.8")]
+    assert evaluarGrupo("mapStacks()", filas) == [
+        {"id": "g:grp:blog", "label": "blog", "count": 1}, {"id": GRUPO, "label": "tienda", "count": 3}]
+
+
+def test_grupo_con_sus_conexiones_hacia_fuera_y_entre_si():
+    filas = [fila("tienda-web", "8.8.8.8"), fila("tienda-web", "8.8.8.8", direccion="saliente"),
+             fila("tienda-web", "172.18.0.3", 5432, "saliente", "base", "docker"),
+             fila("base", "8.8.8.8", direccion="saliente"), fila("base", "172.18.0.9", 80, "saliente", "blog", "docker"),
+             fila("blog", "1.1.1.1")]
+    nodos = evaluarGrupo("layoutStack().nodes.map(n => n.id)", filas)
+    # La IP compartida cuelga de los dos contenedores; lo del blog con terceros no sale.
+    assert sorted(nodos) == ["c:base", "c:blog", "c:servidor", "c:tienda-web", "i:8.8.8.8", "i:8.8.8.8"]
+    aristas = evaluarGrupo("layoutStack().edges.filter(e => e.arrow).map(e => [e.a.id, e.b.id, e.cls])", filas)
+    assert sorted(aristas) == [
+        ["c:base", "c:blog", "out"], ["c:base", "i:8.8.8.8", "out"], ["c:tienda-web", "c:base", "talk"],
+        ["c:tienda-web", "i:8.8.8.8", "out"], ["i:8.8.8.8", "c:tienda-web", "in"]]
+
+
+def test_grupo_filtra_conexiones_pero_conserva_sus_contenedores():
+    filas = [fila("tienda-web", "8.8.8.8"), fila("base", "1.1.1.1", direccion="saliente")]
+    nodos = "layoutStack().nodes.map(n => n.id)"
+    assert "i:1.1.1.1" not in evaluarGrupo(nodos, filas, filter="8.8.8.8")
+    entrantes = evaluarGrupo(nodos, filas, dir="entrante")
+    assert "i:8.8.8.8" in entrantes and "i:1.1.1.1" not in entrantes and "c:base" in entrantes
+
+
+def test_grupo_con_muchas_conexiones_las_ensena_por_partes_y_sin_solaparse():
+    filas = [fila(c, f"203.0.113.{i}") for c in ("tienda-web", "base") for i in range(60)]
+    etiquetas = evaluarGrupo("layoutStack().nodes.filter(n => n.more).map(n => [n.id, n.label])", filas)
+    assert sorted(etiquetas) == [["peers:c:base", "+20 más"], ["peers:c:tienda-web", "+20 más"]]
+    assert evaluarGrupo("""(() => {
+      map.open.set('peers:c:base', 60);
+      const nodos = layoutStack().nodes;
+      return nodos.every((a, i) => nodos.slice(i + 1).every(b => Math.hypot(a.x - b.x, a.y - b.y) > a.r + b.r));
+    })()""", filas) is True
+
+
+def test_grupo_que_ya_no_existe():
+    assert evaluarGrupo("layoutStack().nodes.map(n => n.id)", [], focus="g:grp:nada") == ["c:servidor"]
+    assert "Sin conexiones" in evaluarGrupo("renderMapStackPanel()", [], focus="g:grp:nada")

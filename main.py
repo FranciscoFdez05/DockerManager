@@ -37,6 +37,7 @@ import tareas
 import procesos
 import trafico
 import fallos
+import estadoContenedor
 import logging
 import sqlite3
 import time
@@ -490,14 +491,34 @@ def _container_info(raw: dict) -> dict:
     }
 
 
-def _all_container_infos(client) -> list[dict]:
+def _all_container_infos(client, marcarFinalizados: bool = False) -> list[dict]:
+    """Resumen de todos los contenedores.
+
+    Args:
+        client: Cliente de Docker.
+        marcarFinalizados: Añade ``finalizado: True`` a los de un solo uso ya
+            terminados. La política de reinicio no viene en el listado, así que
+            cuesta un ``inspect`` por cada contenedor que salió con código 0.
+    """
     infos = []
     for raw in client.api.containers(all=True):
         try:
-            infos.append(_container_info(raw))
+            info = _container_info(raw)
         except (KeyError, TypeError, ValueError):
             continue  # un contenedor corrupto no debe tumbar todo el listado
+        if marcarFinalizados and estadoContenedor.salioBien(raw.get("Status") or "") and _noSeRelanza(client, raw["Id"]):
+            info["finalizado"] = True
+        infos.append(info)
     return infos
+
+
+def _noSeRelanza(client, containerId: str) -> bool:
+    try:
+        return estadoContenedor.noSeRelanza(client.api.inspect_container(containerId))
+    except docker.errors.APIError as error:
+        # Lo normal es que lo hayan borrado entre el listado y el inspect.
+        logger.debug("No se pudo inspeccionar %s: %s", containerId[:12], error)
+        return False
 
 
 def _user_ref(ci: dict) -> dict:
@@ -507,7 +528,7 @@ def _user_ref(ci: dict) -> dict:
 # ── Containers ────────────────────────────────────────────────────────────────
 @app.get("/api/containers")
 def list_containers():
-    infos = _all_container_infos(get_docker())
+    infos = _all_container_infos(get_docker(), marcarFinalizados=True)
     # Marca solo los protegidos: la interfaz les quita detener, pausar y
     # eliminar. El resto de entradas no cambia.
     for ci in infos:
@@ -782,7 +803,7 @@ def container_stats_once(container_id: str):
     if c.status != "running":
         return _parse_stats({})
     try:
-        return _parse_stats(c.stats(stream=False))
+        return {**_parse_stats(c.stats(stream=False)), **estadoContenedor.actividad(c.attrs)}
     except Exception as e:
         raise HTTPException(500, str(e))
 
@@ -1188,7 +1209,8 @@ def _construirTelegram(anterior: telegrama.ServicioTelegram | None = None) -> No
     """
     global _telegram, _vigilancia
     config = _configTelegram()
-    comandos = avisos.crearComandos(__version__, lambda: _all_container_infos(dockerProveedor.obtener()), host_stats)
+    comandos = avisos.crearComandos(__version__, lambda: _all_container_infos(dockerProveedor.obtener(), marcarFinalizados=True),
+                                    host_stats)
     _telegram = telegrama.construir(config.token, config.idsTexto, config.categoriasTexto, comandos,
                                     config.timeoutSegundos)
     if _telegram is None:

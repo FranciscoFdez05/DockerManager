@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.5.0-blue" alt="Versión"></a>
+  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.6.0-blue" alt="Versión"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -27,7 +27,9 @@ Interfaz web **autoalojada** para gestionar Docker desde el navegador. Construid
 - Lista todos los contenedores con nombre, imagen, estado, puertos y estadísticas en vivo de CPU/RAM
 - Contenedores agrupados por stack de Docker Compose o, si no hay, por el prefijo del nombre (`App`, `App-db`, `App-caddy` comparten grupo), con grupos plegables e inicio/reinicio/parada de un grupo completo
 - Iniciar, detener, reiniciar, pausar y reanudar contenedores
-- Estado del healthcheck y filtro por estado
+- Estado del healthcheck, tiempo encendido, reinicios automáticos y filtro por estado
+- Los contenedores de un solo uso que terminaron bien (código 0 y política de reinicio `no` u `on-failure`) salen como **Finalizado** y no cuentan como caídos
+- Orden por nombre, CPU o RAM dentro de los grupos, con el total de CPU y RAM de cada grupo desplegado
 - Crear contenedores desde la UI: imagen, nombre, comando, política de reinicio, puertos, variables de entorno, volúmenes y red
 - Streaming de logs en tiempo real con desplazamiento automático, limpiar y descargar como `.log`
 - Botón **Ver fallos** en los contenedores con fallos: comprobaciones de salud fallidas con su salida y solo las líneas de error (con sus trazas) de las últimas 5000 líneas de log
@@ -72,7 +74,7 @@ Interfaz web **autoalojada** para gestionar Docker desde el navegador. Construid
 
 ### Conexiones y registro de actividad
 - Vista **Conexiones** con cuatro pestañas: **Mapa** (grafo interactivo, ver abajo), **Por contenedor** (qué IPs se conectan a cada contenedor), **Por IP** (a qué contenedores se conecta cada IP) y **Panel** (quién ha usado DockerManager y qué ha hecho)
-- **Mapa**: el servidor en el centro, sus contenedores alrededor y líneas entre los que se hablan. Al pulsar un contenedor pasa al centro: a la izquierda, lo que recibe; a la derecha, lo que hace, agrupado en Internet, red local y contenedores. Los grupos se despliegan en IPs y, al pulsar una IP, pasa al centro con todos los contenedores con los que ha hablado. El panel lateral detalla puertos, fechas y muestras. Zoom con la rueda, arrastrar para mover y manejo con teclado
+- **Mapa**: el servidor en el centro, sus contenedores alrededor y líneas entre los que se hablan. Al pulsar un contenedor pasa al centro: a la izquierda, lo que recibe; a la derecha, lo que hace, agrupado en Internet, red local y contenedores. Los grupos se despliegan en IPs y, al pulsar una IP, pasa al centro con todos los contenedores con los que ha hablado. El panel lateral detalla puertos, fechas y muestras. El selector de **grupo** enseña un solo stack: el servidor en el centro, un nodo por cada contenedor del grupo y, colgando de cada uno, todas sus conexiones entrantes (verde) y salientes (azul). Zoom con la rueda, arrastrar para mover y manejo con teclado
 - Cada pocos segundos (15 por defecto) la app lee los sockets TCP de cada contenedor en marcha (`/proc/<pid>/net/tcp` y `tcp6`) y los del propio servidor (SSH y demás servicios fuera de contenedores). Cada conexión se clasifica como entrante (a un puerto en escucha) o saliente, y las IPs que son de otro contenedor aparecen con su nombre
 - Cada petición al panel queda registrada con la IP de origen, la ruta, el contenedor afectado y el código HTTP, incluidos los logins fallidos y las peticiones rechazadas por falta de sesión. Los cambios (arrancar, parar, borrar...), las terminales y los logs en vivo se guardan además uno a uno con fecha y duración
 - Se guarda en SQLite (`registro.db` en el volumen de datos), agregado para que el sondeo de la interfaz no acumule filas. Lo que lleva 30 días sin verse se borra (las IPs son datos personales) y cada tabla tiene un tope de 200.000 filas. Las peticiones que no llegan a una ruta conocida (sin sesión, 404) se agrupan como `/api/*`, así que inventar URLs no crea filas nuevas
@@ -236,7 +238,7 @@ Caddy corre como root dentro de su contenedor, como en los otros dos proyectos. 
 ./docker-update.sh
 ```
 
-**Desde la web** — pulsa la versión de la cabecera (`v1.5.0`) y se abre el desplegable de
+**Desde la web** — pulsa la versión de la cabecera (`v1.6.0`) y se abre el desplegable de
 actualización: versión instalada y última publicada (leída del `version.py` de la rama en
 GitHub), **Comprobar versiones** y **Actualizar ahora**. Si hay versión nueva, la versión lleva
 un punto ámbar. Los dos botones abren la ventana de actualización, con las dos versiones y las
@@ -316,6 +318,7 @@ DockerManager/
 ├── conexiones.py        # Lee los sockets TCP de cada contenedor en /proc
 ├── procesos.py          # Procesos del host: CPU, memoria y contenedor
 ├── trafico.py           # Conexiones abiertas, IPs más activas y velocidad de red
+├── estadoContenedor.py  # Contenedores de un solo uso finalizados, tiempo encendido y reinicios
 ├── fallos.py            # Comprobaciones de salud fallidas y errores de los logs
 ├── ritmos.py            # Velocidades a partir de contadores del kernel
 ├── registro.py          # Registro de actividad en SQLite (conexiones, peticiones, acciones)
@@ -351,7 +354,7 @@ DockerManager/
 
 | Método | Ruta | Descripción |
 |---|---|---|
-| `GET` | `/api/containers` | Listar todos |
+| `GET` | `/api/containers` | Listar todos (`finalizado: true` en los de un solo uso ya terminados) |
 | `POST` | `/api/containers/create` | Crear |
 | `POST` | `/api/containers/{id}/start` | Iniciar |
 | `POST` | `/api/containers/{id}/stop` | Detener |
@@ -361,7 +364,7 @@ DockerManager/
 | `DELETE` | `/api/containers/{id}` | Eliminar |
 | `GET` | `/api/containers/{id}/inspect` | Inspección completa |
 | `GET` | `/api/containers/{id}/processes` | Lista de procesos (top) |
-| `GET` | `/api/containers/{id}/stats_once` | Estadísticas puntuales (CPU y memoria a `null` si no hay medición) |
+| `GET` | `/api/containers/{id}/stats_once` | Estadísticas puntuales, tiempo encendido y reinicios (CPU y memoria a `null` si no hay medición) |
 | `GET` | `/api/containers/{id}/logs/download` | Descargar logs |
 | `GET` | `/api/containers/{id}/fallos` | Solo comprobaciones de salud fallidas y errores de los logs |
 | `POST` | `/api/containers/{id}/networks/connect` | Conectar a red |

@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.5.0-blue" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.6.0-blue" alt="Version"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -27,7 +27,9 @@
 - List all containers with name, image, status, ports, and live CPU/RAM stats
 - Containers grouped by Docker Compose stack, or by name prefix when there is none (`App`, `App-db`, `App-caddy` share a group), with collapsible groups and one-click start/restart/stop for a whole group
 - Start, stop, restart, pause, and resume containers
-- Healthcheck status and status filter
+- Healthcheck status, uptime, automatic restart count, and status filter
+- One-shot containers that ended successfully (exit code 0 and restart policy `no` or `on-failure`) show as **Finalizado** and do not count as down
+- Sort by name, CPU, or RAM within the groups, with CPU/RAM totals for each expanded group
 - Create containers via UI: image, name, command, restart policy, ports, environment variables, volumes, and network
 - Real-time log streaming with autoscroll, clear, and download as `.log`
 - **Ver fallos** button on unhealthy containers: failed healthchecks with their output, plus only the error lines (and tracebacks) from the last 5000 log lines
@@ -73,7 +75,7 @@
 
 ### Connections and audit log
 - **Connections** view with four tabs: **Map** (interactive graph, see below), **By container** (which IPs connect to each container), **By IP** (which containers each IP connects to) and **Panel** (who used DockerManager and what they did)
-- **Map**: the server in the middle with its containers around it and lines between the ones that talk to each other. Click a container to centre it: what it receives is on the left and what it opens on the right, grouped into Internet, LAN and containers. Groups unfold into IPs, and clicking an IP centres it and shows every container it has talked to. The side panel lists ports, dates and samples. Wheel to zoom, drag to move, keyboard accessible
+- **Map**: the server in the middle with its containers around it and lines between the ones that talk to each other. Click a container to centre it: what it receives is on the left and what it opens on the right, grouped into Internet, LAN and containers. Groups unfold into IPs, and clicking an IP centres it and shows every container it has talked to. The side panel lists ports, dates and samples. The **group** selector shows a single stack: the server in the middle, one node per container of the group and, hanging from each one, all its incoming (green) and outgoing (blue) connections. Wheel to zoom, drag to move, keyboard accessible
 - Every few seconds (15 by default) the app reads the TCP sockets of each running container (`/proc/<pid>/net/tcp` and `tcp6`) and of the host itself (SSH and other non-container services). Each connection is classified as incoming (to a listening port) or outgoing, and IPs that belong to another container are labelled with its name
 - Every request to the panel is logged with its client IP, route, target container and HTTP status, including failed logins and requests rejected for lack of session. Changes (start, stop, delete...), terminals and log streams are also kept one by one with date and duration
 - Stored in SQLite (`registro.db` in the data volume), aggregated so the UI polling does not pile up rows. Anything not seen for 30 days is deleted (IPs are personal data), and each table is capped at 200,000 rows. Requests that never reach a known route (no session, 404) are grouped as `/api/*` so made-up URLs cannot create new rows
@@ -237,7 +239,7 @@ Caddy runs as root inside its container, like in the other two projects. The off
 ./docker-update.sh
 ```
 
-**From the web UI** — click the version badge in the header (`v1.5.0`) to open the update
+**From the web UI** — click the version badge in the header (`v1.6.0`) to open the update
 dropdown: installed vs. latest published version (read from `version.py` on the GitHub
 branch), **Check versions** and **Update now**. A dot appears on the badge when a new version
 is out. Both buttons open the update window, with both versions and the release notes of
@@ -316,6 +318,7 @@ DockerManager/
 ├── conexiones.py        # Reads each container's TCP sockets from /proc
 ├── procesos.py          # Host processes: CPU, memory and container
 ├── trafico.py           # Open connections, busiest IPs and network speed
+├── estadoContenedor.py  # Finished one-shot containers, uptime and restart count
 ├── fallos.py            # Failed healthchecks and error lines from container logs
 ├── ritmos.py            # Rates computed from kernel counters
 ├── registro.py          # SQLite activity log (connections, requests, actions)
@@ -351,7 +354,7 @@ DockerManager/
 
 | Method | Route | Description |
 |---|---|---|
-| `GET` | `/api/containers` | List all |
+| `GET` | `/api/containers` | List all (`finalizado: true` on finished one-shot containers) |
 | `POST` | `/api/containers/create` | Create |
 | `POST` | `/api/containers/{id}/start` | Start |
 | `POST` | `/api/containers/{id}/stop` | Stop |
@@ -361,7 +364,7 @@ DockerManager/
 | `DELETE` | `/api/containers/{id}` | Remove |
 | `GET` | `/api/containers/{id}/inspect` | Full inspect |
 | `GET` | `/api/containers/{id}/processes` | Process list (top) |
-| `GET` | `/api/containers/{id}/stats_once` | Snapshot stats (CPU and memory are `null` when there is no reading) |
+| `GET` | `/api/containers/{id}/stats_once` | Snapshot stats, uptime and restart count (CPU and memory are `null` when there is no reading) |
 | `GET` | `/api/containers/{id}/logs/download` | Download logs |
 | `GET` | `/api/containers/{id}/fallos` | Failed healthchecks and log errors only |
 | `POST` | `/api/containers/{id}/networks/connect` | Connect to network |

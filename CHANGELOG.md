@@ -3,6 +3,19 @@
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 `docker-update.sh` imprime la primera sección al actualizar.
 
+## [1.6.0] - 2026-12-15
+
+### Añadido
+- Selector de grupo en el **Mapa** de **Conexiones**: enseña un solo stack, con el servidor en el centro, sus contenedores alrededor y todas las conexiones entrantes y salientes de cada uno. Los grupos son los mismos que en la tabla de contenedores.
+- Estado **Finalizado** para los contenedores de un solo uso que terminaron bien (código 0 y política de reinicio `no` u `on-failure`), como `dockermanager-permisos`. Salen en gris, tienen su filtro y no cuentan como caídos en los totales, en los avisos del navegador ni en `/estado` y `/contenedores` de Telegram. `GET /api/containers` los marca con `finalizado` (`estadoContenedor.py`).
+- Tiempo encendido y reinicios automáticos bajo el estado de cada contenedor. `GET /api/containers/{id}/stats_once` devuelve `uptime_seconds` y `restart_count`.
+- La tabla de contenedores se ordena por nombre, CPU o RAM al pulsar la cabecera, sin deshacer los grupos. El orden elegido se recuerda.
+- Consumo total de CPU y RAM en la cabecera de cada grupo desplegado.
+
+### Cambiado
+- Todas las filas de la tabla de contenedores tienen el mismo alto. **Ver fallos** ocupa el lugar del texto «Con fallos» en vez de añadir una línea.
+- El «sin usar» de las tarjetas Imágenes y Volúmenes sale en ámbar y lleva a **Limpieza**.
+
 ## [1.5.0] - 2026-12-15
 
 ### Añadido

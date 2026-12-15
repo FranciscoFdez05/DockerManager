@@ -347,14 +347,16 @@ def textoEstado(version: str, contenedores: list[dict], host: dict) -> str:
 
     Args:
         version: Versión de la app.
-        contenedores: Dicts con al menos ``status`` y ``health``.
+        contenedores: Dicts con al menos ``status`` y ``health``. Los que llevan
+            ``finalizado`` no cuentan en el total: ya hicieron su trabajo.
         host: Dict con ``cpu_pct``, ``mem_pct``, ``disk_pct`` y ``cpu_temp``.
     """
     enMarcha = sum(1 for c in contenedores if c.get("status") == "running")
+    esperados = sum(1 for c in contenedores if not c.get("finalizado"))
     problemas = sum(1 for c in contenedores if c.get("health") == "unhealthy" or c.get("status") in ("dead", "restarting"))
     lineas = [
         f"<b>DockerManager {escapar(version)}</b>",
-        f"Contenedores: {enMarcha}/{len(contenedores)} en marcha" + (f", {problemas} con problemas" if problemas else ""),
+        f"Contenedores: {enMarcha}/{esperados} en marcha" + (f", {problemas} con problemas" if problemas else ""),
         f"CPU: {escapar(host.get('cpu_pct'))} %",
         f"RAM: {escapar(host.get('mem_pct'))} %",
         f"Disco: {escapar(host.get('disk_pct'))} %",
@@ -365,10 +367,10 @@ def textoEstado(version: str, contenedores: list[dict], host: dict) -> str:
 
 
 def textoContenedores(contenedores: list[dict]) -> str:
-    """Lista de /contenedores: primero los que tienen problemas, luego parados y en marcha.
+    """Lista de /contenedores: primero los que tienen problemas, luego parados, en marcha y finalizados.
 
     Args:
-        contenedores: Dicts con ``name``, ``status`` y ``health``.
+        contenedores: Dicts con ``name``, ``status``, ``health`` y, si procede, ``finalizado``.
     """
     if not contenedores:
         return "No hay contenedores."
@@ -376,12 +378,14 @@ def textoContenedores(contenedores: list[dict]) -> str:
     def prioridad(c: dict) -> tuple[int, str]:
         if c.get("health") == "unhealthy" or c.get("status") in ("dead", "restarting"):
             return (0, c.get("name") or "")
+        if c.get("finalizado"):
+            return (3, c.get("name") or "")
         return (1 if c.get("status") != "running" else 2, c.get("name") or "")
 
     ordenados = sorted(contenedores, key=prioridad)
     lineas = [f"<b>Contenedores ({len(contenedores)})</b>"]
     for c in ordenados[:maxContenedoresListados]:
-        estado = c.get("status") or "?"
+        estado = "finalizado" if c.get("finalizado") else c.get("status") or "?"
         if c.get("health"):
             estado += f", {c['health']}"
         lineas.append(f"<code>{escapar(c.get('name'))}</code> - {escapar(estado)}")
