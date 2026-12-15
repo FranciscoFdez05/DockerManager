@@ -3,6 +3,23 @@
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 `docker-update.sh` imprime la primera sección al actualizar.
 
+## [1.4.0] - 2026-12-15
+
+### Añadido
+- Menú lateral con todas las secciones, agrupadas en Docker, Monitorización y Mantenimiento, y con el número de contenedores, imágenes, volúmenes y redes. En pantallas estrechas se pliega tras un botón de la cabecera.
+- Cada sección tiene su URL (`#/contenedores`, `#/servidor`, `#/actividad`...): funcionan recargar, atrás, los favoritos y abrir dos secciones en pestañas distintas.
+- Las tarjetas de Imágenes, Volúmenes y Redes del resumen llevan a su sección.
+
+### Cambiado
+- **Servidor**, **Actividad**, **Conexiones**, **Sistema** y **Limpieza** (antes **Limpiar**) pasan de ventanas a secciones a página completa. Imágenes, Volúmenes y Redes dejan de ir debajo de la tabla de contenedores y tienen la suya.
+- **Prune** está ahora en **Limpieza**, y **Ajustes** y **Cerrar sesión**, al pie del menú lateral.
+- **Actualizar**, en la cabecera, recarga los datos de la sección abierta. El consumo de cada contenedor solo se consulta con la tabla de contenedores a la vista, y al refrescarla se mantiene el último valor en lugar de un guion.
+- Tabla de contenedores: iconos de línea en lugar de emojis, en color solo al pasar el ratón; la salud aparece con texto bajo el estado, las imágenes se muestran sin el digest y los puertos que no caben pasan a otra línea.
+
+### Corregido
+- La tecla Escape cerraba las pantallas de login y de configuración inicial y dejaba a la vista la interfaz vacía.
+- La confirmación de **Prune** decía que borraba las imágenes sin usar; solo borra las que no tienen etiqueta.
+
 ## [1.3.0] - 2026-12-15
 
 ### Añadido

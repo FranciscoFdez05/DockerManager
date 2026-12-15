@@ -45,6 +45,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 function boot() {
   requestNotifPermission();
+  window.addEventListener('hashchange', showCurrentView);
+  showCurrentView();
   loadAll();
   setInterval(loadContainers, 12000);
   setInterval(loadHostStats, 4000);
@@ -59,12 +61,66 @@ function boot() {
 }
 
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') { closeAllModals(); closeVersionPopover(); }
+  // Sin sesión no hay nada que cerrar: el login y el alta no son descartables.
+  const authOpen = ['setup-modal', 'login-modal'].some(id => !q(id).classList.contains('hidden'));
+  if (e.key === 'Escape' && !authOpen) { closeAllModals(); closeVersionPopover(); toggleSidebar(false); }
 });
 
 document.addEventListener('click', e => {
   if (!e.target.closest('#version-popover, #app-version-btn')) closeVersionPopover();
 });
+
+// ── Vistas ─────────────────────────────────────────────────────────────────
+// El hash (#/servidor) decide qué sección ocupa el contenido principal: así
+// funcionan recargar, atrás, los favoritos y abrir dos vistas en dos pestañas.
+// open/close arrancan y paran lo que cada vista consulta, para no pedir datos
+// que no se ven. refresh es lo que hace el botón «Actualizar» de la cabecera.
+const DEFAULT_VIEW = 'contenedores';
+const VIEWS = {
+  contenedores: { title: 'Contenedores', desc: 'Estado y acciones, agrupados por stack', open: refreshMiniStats, refresh: loadAll },
+  imagenes: { title: 'Imágenes', desc: 'Imágenes descargadas y quién las usa', refresh: loadAll },
+  volumenes: { title: 'Volúmenes', desc: 'Datos persistentes de los contenedores', refresh: loadAll },
+  redes: { title: 'Redes', desc: 'Redes definidas en Docker', refresh: loadAll },
+  servidor: { title: 'Servidor', desc: 'CPU, memoria, disco y temperaturas en vivo', open: openServer, close: closeServer, refresh: loadServerMetrics },
+  actividad: { title: 'Actividad', desc: 'Procesos, conexiones abiertas y tráfico en tiempo real', open: openActivity, close: closeActivity, refresh: () => loadActivity(true) },
+  conexiones: { title: 'Conexiones', desc: 'Historial de quién se conecta a cada contenedor y al panel', open: openConnections, refresh: loadConnections },
+  sistema: { title: 'Sistema', desc: 'Información de Docker y del host', open: openSystemInfo, refresh: openSystemInfo },
+  limpieza: { title: 'Limpieza', desc: 'Imágenes y volúmenes que no usa ningún contenedor', open: openCleanup, refresh: loadCleanup },
+};
+let currentView = null;
+
+function showCurrentView() {
+  const key = location.hash.replace(/^#\//, '');
+  showView(Object.hasOwn(VIEWS, key) ? key : DEFAULT_VIEW);
+}
+
+function showView(key) {
+  toggleSidebar(false);
+  if (key === currentView) return;
+  if (currentView) VIEWS[currentView].close?.();
+  currentView = key;
+  const view = VIEWS[key];
+  Object.keys(VIEWS).forEach(k => q(`view-${k}`).classList.toggle('hidden', k !== key));
+  document.querySelectorAll('.side-link[data-view]').forEach(a => {
+    if (a.dataset.view === key) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+  });
+  q('view-title').textContent = view.title;
+  q('view-desc').textContent = view.desc;
+  q('create-btn').classList.toggle('hidden', key !== 'contenedores');
+  document.title = `${view.title} · DockerManager`;
+  window.scrollTo(0, 0);
+  // Después de mostrar la sección: Chart.js mide el canvas al crearse.
+  view.open?.();
+}
+
+function refreshView() { VIEWS[currentView]?.refresh(); }
+
+// Solo afecta en pantallas estrechas; en las anchas el menú está siempre visible.
+function toggleSidebar(open = !q('sidebar').classList.contains('open')) {
+  q('sidebar').classList.toggle('open', open);
+  q('side-backdrop').classList.toggle('hidden', !open);
+  q('menu-btn').setAttribute('aria-expanded', open);
+}
 
 // ── Versión ────────────────────────────────────────────────────────────────
 // /api/health es público, así que la versión se ve también en la pantalla de login
@@ -1362,7 +1418,7 @@ async function settingsCheckUpdate() {
 
 function settingsOpenCleanup() {
   closeModal('settings-modal');
-  openCleanup();
+  location.hash = '#/limpieza';
 }
 
 // ── Notifications ──────────────────────────────────────────────────────────
@@ -1485,14 +1541,20 @@ function renderSummary() {
   const running = c.filter(x => x.status === 'running').length;
   const unusedImgs = data.images.filter(i => !i.used_by.length).length;
   const unusedVols = data.volumes.filter(v => !v.used_by.length).length;
-  const card = (label, value, sub, cls = '') =>
-    `<div class="sum-card ${cls}"><div class="sum-val">${value}</div><div class="sum-label">${label}</div><div class="sum-sub">${sub}</div></div>`;
+  const card = (label, value, sub, { cls = '', view = '' } = {}) => {
+    const body = `<div class="sum-val">${value}</div><div class="sum-label">${label}</div><div class="sum-sub">${sub}</div>`;
+    return view ? `<a class="sum-card ${cls}" href="#/${view}">${body}</a>` : `<div class="sum-card ${cls}">${body}</div>`;
+  };
   q('summary').innerHTML =
-    card('Contenedores', `${running}<small>/${c.length}</small>`, 'corriendo / total', running === c.length ? '' : 'warn') +
+    card('Contenedores', `${running}<small>/${c.length}</small>`, 'corriendo / total', { cls: running === c.length ? '' : 'warn' }) +
     card('Stacks', new Set(c.map(x => x.project).filter(Boolean)).size, 'proyectos compose') +
-    card('Imágenes', data.images.length, `${unusedImgs} sin usar`) +
-    card('Volúmenes', data.volumes.length, `${unusedVols} sin usar`) +
-    card('Redes', data.networks.length, 'definidas');
+    card('Imágenes', data.images.length, `${unusedImgs} sin usar`, { view: 'imagenes' }) +
+    card('Volúmenes', data.volumes.length, `${unusedVols} sin usar`, { view: 'volumenes' }) +
+    card('Redes', data.networks.length, 'definidas', { view: 'redes' });
+  q('nav-contenedores').textContent = `${running}/${c.length}`;
+  q('nav-imagenes').textContent = data.images.length;
+  q('nav-volumenes').textContent = data.volumes.length;
+  q('nav-redes').textContent = data.networks.length;
 }
 
 // Cabecera de grupo colapsable, común a las tres tablas
@@ -1500,7 +1562,7 @@ function groupRow(key, title, meta, cols, extra = '') {
   const closed = !!collapsed[key];
   return `<tr class="group-row" data-key="${esc(key)}"><td colspan="${cols}">
     <div class="group-head">
-      <button class="group-toggle" data-key="${esc(key)}" onclick="toggleGroup(this.dataset.key)" aria-expanded="${!closed}" title="${closed ? 'Expandir' : 'Contraer'}">${closed ? '&#9656;' : '&#9662;'}</button>
+      <button class="group-toggle" data-key="${esc(key)}" onclick="toggleGroup(this.dataset.key)" aria-expanded="${!closed}" title="${closed ? 'Expandir' : 'Contraer'}">${svgIcon('chevron')}</button>
       <span class="group-title">${esc(title)}</span>
       <span class="group-meta">${meta}</span>
       <span class="group-extra">${extra}</span>
@@ -1569,6 +1631,14 @@ function groupByOwner(items, fallbackKey) {
 
 function plural(n, one, many) { return `${n} ${n === 1 ? one : many}`; }
 
+const HEALTH_LABELS = { healthy: 'Sano', unhealthy: 'Con fallos', starting: 'Comprobando' };
+
+// Sin el digest: ocupa toda la columna y el valor completo ya sale en el title.
+function shortImage(ref) {
+  const name = ref.split('@')[0];
+  return name.startsWith('sha256:') ? name.slice(0, 19) : name;
+}
+
 const PROTECTED_BLOCKED_OPS = new Set(['stop', 'pause', 'remove']);
 
 function containerRow(c) {
@@ -1577,7 +1647,7 @@ function containerRow(c) {
   const cls = STATUS_CLASS[c.status] || 's-other';
   const label = STATUS_LABELS[c.status] || c.status;
   const health = c.health
-    ? ` <span class="health health-${esc(c.health)}" title="Healthcheck: ${esc(c.health)}">${c.health === 'healthy' ? '&#10003;' : c.health === 'unhealthy' ? '&#10007;' : '&#8230;'}</span>` : '';
+    ? `<div class="cell-sub health health-${esc(c.health)}" title="Healthcheck: ${esc(c.health)}">${esc(HEALTH_LABELS[c.health] || c.health)}</div>` : '';
 
   // Docker publica el mismo puerto una vez por familia IP (v4 y v6): deduplicamos
   const portEntries = [...new Map(
@@ -1593,7 +1663,7 @@ function containerRow(c) {
 
   // Cada acción va en una ranura fija de la rejilla → columnas alineadas entre filas
   const icon = (slot, cls, glyph, title, onclick) =>
-    `<button class="icon-btn ${cls}" style="grid-column:${slot}" title="${title}" aria-label="${title}" onclick="${onclick}">${glyph}</button>`;
+    `<button class="icon-btn ${cls}" style="grid-column:${slot}" title="${title}" aria-label="${title}" onclick="${onclick}">${svgIcon(glyph)}</button>`;
   // Protegido ([docker] contenedores_protegidos, el Caddy propio): es la
   // entrada a esta web, así que no se ofrece nada que la deje sin acceso. El
   // servidor también lo rechaza; esto solo evita ofrecer el botón.
@@ -1601,39 +1671,40 @@ function containerRow(c) {
     c.protegido && PROTECTED_BLOCKED_OPS.has(name) ? ''
       : icon(slot, cls, glyph, title, `action('${c.id}','${name}')`);
 
-  const logBtn   = icon(5, 'btn-accent', '&#x1F4CB;', 'Logs',      `openLogs('${c.id}','${esc(c.name)}')`);
-  const statsBtn = icon(6, 'btn-accent', '&#x1F4CA;', 'Stats',     `openStats('${c.id}','${esc(c.name)}')`);
-  const inspBtn  = icon(7, '',           '&#x1F50D;', 'Inspect',   `openInspect('${c.id}','${esc(c.name)}')`);
-  const procsBtn = icon(8, '',           '&#x1F9F5;', 'Procesos',  `openProcs('${c.id}','${esc(c.name)}')`);
-  const termBtn  = icon(9, 'btn-yellow', '&#x1F5A5;', 'Terminal',  `openTerminal('${c.id}','${esc(c.name)}')`);
-  const rmBtn    = op(11, 'btn-red', '&#x1F5D1;', 'remove', 'Eliminar');
+  const logBtn   = icon(5, 'btn-accent', 'logs', 'Logs',      `openLogs('${c.id}','${esc(c.name)}')`);
+  const statsBtn = icon(6, 'btn-accent', 'chart', 'Stats',     `openStats('${c.id}','${esc(c.name)}')`);
+  const inspBtn  = icon(7, '',           'search', 'Inspect',   `openInspect('${c.id}','${esc(c.name)}')`);
+  const procsBtn = icon(8, '',           'list', 'Procesos',  `openProcs('${c.id}','${esc(c.name)}')`);
+  const termBtn  = icon(9, 'btn-yellow', 'terminal', 'Terminal',  `openTerminal('${c.id}','${esc(c.name)}')`);
+  const rmBtn    = op(11, 'btn-red', 'trash', 'remove', 'Eliminar');
   const sep      = col => `<span class="act-sep" style="grid-column:${col}"></span>`;
 
   let acts;
   if (isPaused) {
-    acts = [op(3, 'btn-yellow', '&#x25B6;', 'unpause', 'Reanudar'), logBtn, inspBtn, rmBtn];
+    acts = [op(3, 'btn-yellow', 'play', 'unpause', 'Reanudar'), logBtn, inspBtn, rmBtn];
   } else if (isRunning) {
-    acts = [op(1, 'btn-red',    '&#x23F9;', 'stop',    'Detener'),
-            op(2, 'btn-yellow', '&#x21BA;', 'restart', 'Reiniciar'),
-            op(3, 'btn-yellow', '&#x23F8;', 'pause',   'Pausar'),
+    acts = [op(1, 'btn-red',    'stop', 'stop',    'Detener'),
+            op(2, 'btn-yellow', 'refresh', 'restart', 'Reiniciar'),
+            op(3, 'btn-yellow', 'pause', 'pause',   'Pausar'),
             logBtn, statsBtn, inspBtn, procsBtn, termBtn];
   } else {
-    acts = [op(1, 'btn-green', '&#x25B6;', 'start', 'Iniciar'), logBtn, inspBtn, rmBtn];
+    acts = [op(1, 'btn-green', 'play', 'start', 'Iniciar'), logBtn, inspBtn, rmBtn];
   }
   // El separador final solo si hay algo detrás de él
   acts = acts.join('') + sep(4) + (rmBtn && acts.includes(rmBtn) ? sep(10) : '');
 
   const statsCell = isRunning
-    ? `<span class="mini-stats" id="mstat-${c.id}">—</span>`
+    ? `<span class="mini-stats" id="mstat-${c.id}">${miniStats.get(c.id) || '—'}</span>`
     : `<span class="dim">—</span>`;
-  const service = (c.service && c.service !== c.name
-    ? `<span class="svc-tag" title="Servicio compose">${esc(c.service)}</span>` : '')
+  const tags = (c.service && c.service !== c.name
+    ? `<span title="Servicio compose">${esc(c.service)}</span>` : '')
     + (c.protegido
-      ? '<span class="svc-tag" title="Es la entrada a esta web: no se puede detener, pausar ni eliminar desde aquí">&#x1F512; protegido</span>' : '');
+      ? `<span class="cell-lock" title="Es la entrada a esta web: no se puede detener, pausar ni eliminar desde aquí">${svgIcon('lock')}protegido</span>` : '');
+  const service = tags ? `<div class="cell-sub">${tags}</div>` : '';
 
   return `<tr data-name="${esc((c.name + ' ' + (c.project || '') + ' ' + c.image).toLowerCase())}" data-state="${isRunning ? 'running' : 'stopped'}" data-group="${esc(containerGroup(c))}">
     <td title="${esc(c.name)}"><span class="mono cell-name">${esc(c.name)}</span>${service}</td>
-    <td title="${esc(c.image)}"><span class="mono dim">${esc(c.image)}</span></td>
+    <td title="${esc(c.image)}"><span class="mono dim">${esc(shortImage(c.image))}</span></td>
     <td><span class="status-dot ${cls}">${label}</span>${health}</td>
     <td>${ports}</td>
     <td>${statsCell}</td>
@@ -1670,17 +1741,27 @@ function renderContainers(list) {
     const items = groups.get(key);
     const k = esc(key);
     const bulk = items.length < 2 ? '' :
-      `<button class="btn-xs btn-green" onclick="groupAction(this.dataset.k,'start')" data-k="${k}" title="Iniciar todos">&#x25B6; Iniciar</button>` +
-      `<button class="btn-xs btn-yellow" onclick="groupAction(this.dataset.k,'restart')" data-k="${k}" title="Reiniciar todos">&#x21BA; Reiniciar</button>` +
-      `<button class="btn-xs btn-red" onclick="groupAction(this.dataset.k,'stop')" data-k="${k}" title="Detener todos">&#x23F9; Detener</button>`;
+      `<button class="btn-xs btn-green" onclick="groupAction(this.dataset.k,'start')" data-k="${k}" title="Iniciar todos">${svgIcon('play')}Iniciar</button>` +
+      `<button class="btn-xs btn-yellow" onclick="groupAction(this.dataset.k,'restart')" data-k="${k}" title="Reiniciar todos">${svgIcon('refresh')}Reiniciar</button>` +
+      `<button class="btn-xs btn-red" onclick="groupAction(this.dataset.k,'stop')" data-k="${k}" title="Detener todos">${svgIcon('stop')}Detener</button>`;
     html += groupRow(key, groupTitleOf(key), `${plural(items.length, 'contenedor', 'contenedores')} · ${meta(items)}`, 6, bulk);
     if (!collapsed[key]) html += items.map(containerRow).join('');
   });
   q('containers-body').innerHTML = html;
 
-  list.filter(c => c.status === 'running' && !collapsed[containerGroup(c)])
-      .forEach(c => loadMiniStats(c.id));
+  refreshMiniStats();
   filterContainers();
+}
+
+// Último consumo de cada contenedor: al repintar la tabla se enseña este en vez
+// de un guion mientras llega el nuevo.
+const miniStats = new Map();
+
+// Una petición por contenedor: solo con la tabla a la vista.
+function refreshMiniStats() {
+  if (currentView !== 'contenedores') return;
+  data.containers.filter(c => c.status === 'running' && !collapsed[containerGroup(c)])
+      .forEach(c => loadMiniStats(c.id));
 }
 
 async function groupAction(key, op) {
@@ -1707,8 +1788,9 @@ async function loadMiniStats(id) {
     const res = await fetch(`/api/containers/${id}/stats_once`);
     if (!res.ok) return;
     const d = await res.json();
+    miniStats.set(id, `<b>${d.cpu_pct.toFixed(1)}%</b><span>${fmtBytes(d.mem_usage)}</span>`);
     const el = document.getElementById(`mstat-${id}`);
-    if (el) el.textContent = `CPU ${d.cpu_pct.toFixed(1)}% | RAM ${fmtBytes(d.mem_usage)}`;
+    if (el) el.innerHTML = miniStats.get(id);
   } catch (_) {}
 }
 
@@ -1747,8 +1829,8 @@ function renderImages(list) {
       <td>${userChips(img.used_by)}</td>
       <td>${img.created}</td>
       <td class="col-actions"><div class="actions">
-        <button class="icon-btn" title="Historial" aria-label="Historial" onclick="openHistory('${esc(img.id)}','${esc(img.tags[0] || img.id)}')">&#x1F4DC;</button>
-        <button class="icon-btn btn-red" title="Eliminar" aria-label="Eliminar" onclick="removeImage('${esc(img.id)}')">&#x1F5D1;</button>
+        <button class="icon-btn" title="Historial" aria-label="Historial" onclick="openHistory('${esc(img.id)}','${esc(img.tags[0] || img.id)}')">${svgIcon('history')}</button>
+        <button class="icon-btn btn-red" title="Eliminar" aria-label="Eliminar" onclick="removeImage('${esc(img.id)}')">${svgIcon('trash')}</button>
       </div></td>
     </tr>`;
   };
@@ -1757,7 +1839,7 @@ function renderImages(list) {
     const mb = g.items.reduce((t, i) => t + i.size_mb, 0).toFixed(1);
     const old = g.items.filter(i => !i.used_by.length);
     const bulk = old.length
-      ? `<button class="btn-xs btn-red" onclick="removeGroupImages(this.dataset.k)" data-k="${esc(g.key)}" title="Borrar las imágenes del grupo que no usa ningún contenedor">&#x1F5D1; Borrar sin usar (${old.length})</button>`
+      ? `<button class="btn-xs btn-red" onclick="removeGroupImages(this.dataset.k)" data-k="${esc(g.key)}" title="Borrar las imágenes del grupo que no usa ningún contenedor">${svgIcon('trash')}Borrar sin usar (${old.length})</button>`
       : '';
     return groupRow(key, g.title, `${plural(g.items.length, 'imagen', 'imágenes')} · ${mb} MB`, 6, bulk) +
       (collapsed[key] ? '' : g.items.map(row).join(''));
@@ -1806,7 +1888,7 @@ function renderVolumes(list) {
     <td>${userChips(v.used_by)}</td>
     <td>${v.created || '—'}</td>
     <td class="col-actions"><div class="actions">
-      <button class="icon-btn btn-red" title="Eliminar" aria-label="Eliminar" onclick="removeVolume('${esc(v.name)}')">&#x1F5D1;</button>
+      <button class="icon-btn btn-red" title="Eliminar" aria-label="Eliminar" onclick="removeVolume('${esc(v.name)}')">${svgIcon('trash')}</button>
     </div></td>
   </tr>`;
   q('volumes-body').innerHTML = groupByOwner(list, volumeOwner).map(g => {
@@ -1830,7 +1912,7 @@ function renderNetworks(list) {
     <td>${esc(n.scope)}</td>
     <td>${n.containers}</td>
     <td class="col-actions"><div class="actions">
-      <button class="icon-btn btn-red" title="Eliminar" aria-label="Eliminar" onclick="removeNetwork('${esc(n.id)}','${esc(n.name)}')">&#x1F5D1;</button>
+      <button class="icon-btn btn-red" title="Eliminar" aria-label="Eliminar" onclick="removeNetwork('${esc(n.id)}','${esc(n.name)}')">${svgIcon('trash')}</button>
     </div></td>
   </tr>`).join('');
 }
@@ -2330,38 +2412,30 @@ async function openHistory(id, name) {
 
 // ── System info ────────────────────────────────────────────────────────────
 async function openSystemInfo() {
-  q('sysinfo-body').innerHTML = '<p class="dim" style="padding:20px">Cargando...</p>';
-  showModal('sysinfo-modal');
+  q('sysinfo-body').innerHTML = '<p class="dim">Cargando...</p>';
   try {
     const res = await fetch('/api/system/info');
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const d = await res.json();
-    q('sysinfo-body').innerHTML = `
-      <div class="inspect-section" style="padding:20px">
-        ${kv('Hostname', d.hostname)} ${kv('IP del host', d.host_ip)}
-        ${kv('DockerManager', 'v' + d.app_version)} ${kv('Docker versión', d.docker_version)} ${kv('API versión', d.api_version)}
-        ${kv('Sistema operativo', d.os)} ${kv('Kernel', d.kernel)}
-        ${kv('Arquitectura', d.arch)} ${kv('CPUs', d.cpus)}
-        ${kv('Memoria total', d.memory_gb + ' GB')}
-        ${kv('Contenedores corriendo', d.containers_running)}
-        ${kv('Contenedores detenidos', d.containers_stopped)}
-        ${kv('Imágenes', d.images)}
-        ${kv('Storage driver', d.storage_driver)}
-        ${kv('Logging driver', d.logging_driver)}
-        ${d.host_ip ? `<div style="margin-top:14px">
-          <a class="port-tag port-link" href="http://${d.host_ip}" target="_blank">
-            Abrir http://${d.host_ip} en navegador
-          </a></div>` : ''}
-      </div>`;
+    const panel = (title, rows) => `<section class="srv-panel"><h3>${title}</h3>${rows}</section>`;
+    q('sysinfo-body').innerHTML = `<div class="srv-grid">
+      ${panel('Host', kv('Hostname', d.hostname) + kv('IP del host', d.host_ip) +
+        kv('Sistema operativo', d.os) + kv('Kernel', d.kernel) + kv('Arquitectura', d.arch) +
+        kv('CPUs', d.cpus) + kv('Memoria total', d.memory_gb + ' GB') +
+        (d.host_ip ? `<a class="port-tag port-link sys-link" href="http://${esc(d.host_ip)}" target="_blank" rel="noopener">Abrir http://${esc(d.host_ip)} en navegador</a>` : ''))}
+      ${panel('Docker', kv('DockerManager', 'v' + d.app_version) + kv('Docker versión', d.docker_version) +
+        kv('API versión', d.api_version) + kv('Storage driver', d.storage_driver) + kv('Logging driver', d.logging_driver))}
+      ${panel('Recursos', kv('Contenedores corriendo', d.containers_running) +
+        kv('Contenedores detenidos', d.containers_stopped) + kv('Imágenes', d.images))}
+    </div>`;
   } catch (err) {
-    q('sysinfo-body').innerHTML =
-      `<p style="color:var(--red);padding:20px">Error: ${esc(err.message)}</p>`;
+    q('sysinfo-body').innerHTML = `<p style="color:var(--red)">Error: ${esc(err.message)}</p>`;
   }
 }
 
 // ── Servidor ───────────────────────────────────────────────────────────────
-// Métricas del host (/api/system/metrics). Solo se consultan con el modal
-// abierto: el resto del tiempo basta con la barra de la cabecera.
+// Métricas del host (/api/system/metrics). Solo se consultan con la vista
+// abierta: el resto del tiempo basta con la barra de la cabecera.
 const SERVER_REFRESH_MS = 3000;
 const SERVER_PCT_WARN = 70;
 const SERVER_PCT_CRIT = 90;
@@ -2373,7 +2447,6 @@ function openServer() {
   q('srv-cards').innerHTML = '<p class="dim">Cargando...</p>';
   ['srv-cores', 'srv-temps', 'srv-mem', 'srv-sys'].forEach(id => { q(id).innerHTML = ''; });
   q('srv-updated').textContent = '';
-  showModal('server-modal');
   initServerChart();
   serverState.timer = setInterval(loadServerMetrics, SERVER_REFRESH_MS);
   loadServerMetrics();
@@ -2389,7 +2462,7 @@ async function loadServerMetrics() {
     const res = await fetch('/api/system/metrics');
     if (!res.ok) throw new Error(await apiError(res));
     const d = await res.json();
-    // La respuesta puede llegar después de cerrar el modal.
+    // La respuesta puede llegar después de salir de la vista.
     if (!serverState.timer) return;
     renderServer(d);
     pushServerChart(d);
@@ -2526,7 +2599,7 @@ function fmtUptime(secs) {
 
 // ── Prune ──────────────────────────────────────────────────────────────────
 async function confirmPrune() {
-  if (!confirm('¿Eliminar contenedores parados, imágenes sin usar, volúmenes y redes huérfanas?')) return;
+  if (!confirm('¿Eliminar los contenedores parados, las imágenes sin etiqueta y los volúmenes y redes sin uso?')) return;
   try {
     const res = await fetch('/api/system/prune', { method: 'POST' });
     const d = await res.json();
@@ -2546,7 +2619,6 @@ let cleanupData = null;
 async function openCleanup() {
   cleanupData = null;
   q('cleanup-days').value = '';
-  showModal('cleanup-modal');
   await loadCleanup();
 }
 
@@ -2630,7 +2702,6 @@ let connData = null;
 let connTab = 'contenedor';
 
 async function openConnections() {
-  showModal('conn-modal');
   setConnTab(connTab);
   await loadConnections();
 }
@@ -2651,7 +2722,7 @@ async function loadConnections() {
 
 function setConnTab(tab) {
   connTab = tab;
-  document.querySelectorAll('#conn-modal .conn-tab').forEach(b => {
+  document.querySelectorAll('#view-conexiones .conn-tab').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === tab);
     b.setAttribute('aria-selected', b.dataset.tab === tab);
   });
@@ -2807,7 +2878,6 @@ function openActivity() {
   act.paused = false;
   q('act-pause').textContent = 'Pausar';
   q('act-updated').textContent = '';
-  showModal('act-modal');
   act.timer = setInterval(() => { if (!act.paused) loadActivity(); }, ACT_REFRESH_MS);
   setActivityTab(act.tab);
 }
@@ -2855,7 +2925,7 @@ async function loadActivity(force = false) {
 
 function setActivityTab(tab) {
   act.tab = tab;
-  document.querySelectorAll('#act-modal .conn-tab').forEach(b => {
+  document.querySelectorAll('#view-actividad .conn-tab').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === tab);
     b.setAttribute('aria-selected', b.dataset.tab === tab);
   });
@@ -2864,7 +2934,6 @@ function setActivityTab(tab) {
   q('act-scope-wrap').classList.toggle('hidden', tab === 'procesos');
   q('act-filter').placeholder = ACT_PLACEHOLDERS[tab] || '';
   q('act-filter').value = '';
-  q('act-list').scrollTop = 0;
   renderActivity();
   loadActivity(true);
 }
@@ -3090,14 +3159,11 @@ function closeModal(id) {
   if (id === 'log-modal') { if (logWs) { logWs.close(); logWs = null; } }
   if (id === 'term-modal') closeTerminal();
   if (id === 'proc-modal') currentProcId = null;
-  if (id === 'server-modal') closeServer();
-  if (id === 'act-modal') closeActivity();
 }
 
 function closeAllModals() {
   ['setup-modal','login-modal','log-modal','stats-modal','inspect-modal','proc-modal',
-   'sysinfo-modal','server-modal','pull-modal','term-modal','create-modal','history-modal','chpass-modal','cleanup-modal',
-   'update-modal','settings-modal','conn-modal','act-modal']
+   'pull-modal','term-modal','create-modal','history-modal','chpass-modal','update-modal','settings-modal']
     .forEach(id => q(id).classList.add('hidden'));
   if (statsWs) { statsWs.close(); statsWs = null; }
   if (statsChart) { statsChart.destroy(); statsChart = null; }
@@ -3106,8 +3172,6 @@ function closeAllModals() {
   if (term) { term.dispose(); term = null; }
   if (termResizeObserver) { termResizeObserver.disconnect(); termResizeObserver = null; }
   currentProcId = null;
-  closeServer();
-  closeActivity();
 }
 
 // ── UI helpers ─────────────────────────────────────────────────────────────
@@ -3132,6 +3196,9 @@ function fmtBytes(bytes) {
   if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(1) + ' MB';
   return (bytes / 1024 ** 3).toFixed(2) + ' GB';
 }
+
+// Icono del sprite de index.html (<symbol id="i-nombre">).
+function svgIcon(name) { return `<svg class="ico" aria-hidden="true"><use href="#i-${name}"/></svg>`; }
 
 function q(id) { return document.getElementById(id); }
 

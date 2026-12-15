@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.3.0-blue" alt="Versión"></a>
+  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.4.0-blue" alt="Versión"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -49,10 +49,10 @@ Interfaz web **autoalojada** para gestionar Docker desde el navegador. Construid
 
 ### Sistema
 - Barra de estadísticas del host (CPU%, RAM, disco y temperatura de CPU si la hay) actualizada cada 4 segundos vía `psutil`
-- Ventana **Servidor**: estado del host en vivo, refrescado cada 3 segundos mientras está abierta: CPU (total, por núcleo, frecuencia, carga media), RAM y swap, uso de disco y velocidad de lectura/escritura, temperaturas y ventiladores, tiempo encendido y gráfica histórica de CPU / RAM / temperatura. Los valores se ponen en ámbar o rojo al pasar sus umbrales
+- Vista **Servidor**: estado del host en vivo, refrescado cada 3 segundos mientras está abierta: CPU (total, por núcleo, frecuencia, carga media), RAM y swap, uso de disco y velocidad de lectura/escritura, temperaturas y ventiladores, tiempo encendido y gráfica histórica de CPU / RAM / temperatura. Los valores se ponen en ámbar o rojo al pasar sus umbrales
 - Información del demonio Docker: versión, SO, kernel, arquitectura y driver de almacenamiento
 - Limpieza con un clic: contenedores detenidos, imágenes huérfanas, volúmenes sin uso y redes orphan
-- Ventana **Limpiar**: lista las imágenes y volúmenes que no usa ningún contenedor (ni siquiera uno parado) y tienen más de N días (30 por defecto), permite elegir imágenes, volúmenes o ambos y borra solo esos
+- Vista **Limpieza**: lista las imágenes y volúmenes que no usa ningún contenedor (ni siquiera uno parado) y tienen más de N días (30 por defecto), permite elegir imágenes, volúmenes o ambos y borra solo esos
 
 ### Seguridad
 - Cookie de sesión: `HttpOnly`, `SameSite=Strict`; la sesión caduca en el servidor y sobrevive a los reinicios del contenedor (en el volumen de datos solo se guarda su HMAC); el logout y el cambio de contraseña la invalidan
@@ -63,23 +63,23 @@ Interfaz web **autoalojada** para gestionar Docker desde el navegador. Construid
 - Los WebSockets (logs, stats, terminal) rechazan el handshake si `Origin` no coincide con el host
 - Scripts y estilos del CDN fijados con Subresource Integrity (`integrity`)
 - El contenedor corre sin root, con sistema de archivos de solo lectura, `cap_drop: ALL` y `no-new-privileges`
-- `pid: host` (para las ventanas Conexiones y Actividad) deja a la app ver todos los procesos del host y sus argumentos. Con el socket de Docker montado ya equivalía a root, así que el riesgo añadido es poco; quita esa línea y pon `[registro] conexiones = false` si no lo quieres. Si el daemon de Docker usa `userns-remap`, el contenedor no arranca con `pid: host`: quita la línea
+- `pid: host` (para las vistas Conexiones y Actividad) deja a la app ver todos los procesos del host y sus argumentos. Con el socket de Docker montado ya equivalía a root, así que el riesgo añadido es poco; quita esa línea y pon `[registro] conexiones = false` si no lo quieres. Si el daemon de Docker usa `userns-remap`, el contenedor no arranca con `pid: host`: quita la línea
 - Mitigación de XSS: todo el contenido dinámico escapado; cabeceras CSP
 - Anti-clickjacking: `X-Frame-Options: DENY`
 - Prevención de sniffing MIME: `X-Content-Type-Options: nosniff`
 - Comparación de credenciales en tiempo constante con `secrets.compare_digest()`
 
 ### Conexiones y registro de actividad
-- Ventana **Conexiones** con tres pestañas: **Por contenedor** (qué IPs se conectan a cada contenedor), **Por IP** (a qué contenedores se conecta cada IP) y **Panel** (quién ha usado DockerManager y qué ha hecho)
+- Vista **Conexiones** con tres pestañas: **Por contenedor** (qué IPs se conectan a cada contenedor), **Por IP** (a qué contenedores se conecta cada IP) y **Panel** (quién ha usado DockerManager y qué ha hecho)
 - Cada pocos segundos (15 por defecto) la app lee los sockets TCP de cada contenedor en marcha (`/proc/<pid>/net/tcp` y `tcp6`) y los del propio servidor (SSH y demás servicios fuera de contenedores). Cada conexión se clasifica como entrante (a un puerto en escucha) o saliente, y las IPs que son de otro contenedor aparecen con su nombre
 - Cada petición al panel queda registrada con la IP de origen, la ruta, el contenedor afectado y el código HTTP, incluidos los logins fallidos y las peticiones rechazadas por falta de sesión. Los cambios (arrancar, parar, borrar...), las terminales y los logs en vivo se guardan además uno a uno con fecha y duración
 - Se guarda en SQLite (`registro.db` en el volumen de datos), agregado para que el sondeo de la interfaz no acumule filas. Lo que lleva 30 días sin verse se borra (las IPs son datos personales) y cada tabla tiene un tope de 200.000 filas. Las peticiones que no llegan a una ruta conocida (sin sesión, 404) se agrupan como `/api/*`, así que inventar URLs no crea filas nuevas
 - Limitaciones: es un muestreo, así que una conexión más corta que el intervalo puede no verse (se cuentan las que se están cerrando, en `TIME_WAIT`, lo que caza la mayoría de peticiones cortas). Detrás de un proxy inverso se ve la IP del proxy; el contenedor de Caddy incluido muestra las IPs reales de quien entra al panel. Los contenedores con `network_mode: host` aparecen dentro del servidor. Solo TCP
 
 ### Actividad en tiempo real
-- Ventana **Actividad** con cuatro pestañas, refrescada cada 3 segundos: **Resumen**, **Procesos**, **Conexiones** y **Tráfico**. Se puede pausar
+- Vista **Actividad** con cuatro pestañas, refrescada cada 3 segundos: **Resumen**, **Procesos**, **Conexiones** y **Tráfico**. Se puede pausar
 - Procesos del host con PID, contenedor, UID, CPU (100 % = un núcleo), RAM, hilos, estado y antigüedad, con orden y filtro
-- Conexiones TCP abiertas en ese momento, con su estado y clasificadas en red local, Internet o Docker. El histórico está en la ventana Conexiones
+- Conexiones TCP abiertas en ese momento, con su estado y clasificadas en red local, Internet o Docker. El histórico está en la vista Conexiones
 - IPs con más conexiones hacia el servidor y desde él, y velocidad de red por contenedor y por interfaz
 - Los argumentos de los procesos no salen del servidor salvo que actives `[actividad] mostrar_argumentos`: a menudo llevan contraseñas o tokens
 - Limitaciones: usa `pid: host` y no pide más privilegios, así que los bytes se conocen por contenedor y por interfaz, no por IP, y cada conexión se asocia a un contenedor, no a un proceso. Una IPv6 pública de tu propia red local aparece como Internet. Solo TCP
@@ -165,7 +165,7 @@ Todo se ajusta en `config.ini`. Las variables de entorno (`DATA_DIR`, `PORT`, `H
 | `security` | `trusted_proxies` | vacío | IPs, redes CIDR o nombres de host de proxies inversos, separados por comas, de los que se aceptan `X-Forwarded-For` y `X-Forwarded-Proto`. Los nombres se vuelven a resolver cada 30 s. Docker fija `TRUSTED_PROXIES=caddy` |
 | `servidor` | `temperatura_aviso` | `70` | Temperatura de aviso (ºC) si el sensor no publica la suya |
 | `servidor` | `temperatura_critica` | `85` | Temperatura crítica (ºC) si el sensor no publica la suya |
-| `servidor` | `ruta_disco` | `/` | Ruta cuyo sistema de ficheros mide la ventana Servidor |
+| `servidor` | `ruta_disco` | `/` | Ruta cuyo sistema de ficheros mide la vista Servidor |
 | `registro` | `auditoria` | `true` | Registrar cada petición al panel (IP, ruta, contenedor, código) |
 | `registro` | `conexiones` | `true` | Muestrear las conexiones TCP de cada contenedor y del servidor. Necesita `pid: host` en `docker-compose.yml` |
 | `registro` | `intervalo_conexiones_segundos` | `15` | Cada cuánto se muestrea |
@@ -234,7 +234,7 @@ Caddy corre como root dentro de su contenedor, como en los otros dos proyectos. 
 ./docker-update.sh
 ```
 
-**Desde la web** — pulsa la versión de la cabecera (`v1.3.0`) y se abre el desplegable de
+**Desde la web** — pulsa la versión de la cabecera (`v1.4.0`) y se abre el desplegable de
 actualización: versión instalada y última publicada (leída del `version.py` de la rama en
 GitHub), **Comprobar versiones** y **Actualizar ahora**. Si hay versión nueva, la versión lleva
 un punto ámbar. Los dos botones abren la ventana de actualización, con las dos versiones y las
@@ -272,14 +272,15 @@ docker compose down
 
 Abre `http://<ip-del-host>:<puerto>` desde cualquier dispositivo de la misma red (puerto `3080` por defecto; cámbialo en **Ajustes › HTTPS** o en `config.ini` y vuelve a ejecutar `./docker-up.sh`). En el primer inicio se te pedirá crear una cuenta de administrador. Las credenciales se almacenan de forma persistente en un volumen Docker (`dockermanager-data`).
 
-A partir de ahí:
+El menú lateral elige qué vista ocupa el contenido principal. Cada vista tiene su URL (`#/contenedores`, `#/servidor`, `#/actividad`...), así que funcionan recargar, atrás, los favoritos y abrir dos vistas en pestañas distintas. En pantallas estrechas el menú se pliega tras el botón de la cabecera.
 
-- **Contenedores** — la tabla principal. Botones por fila para iniciar/detener/reiniciar/pausar; haz clic en un contenedor para abrir logs, terminal, estadísticas o inspección.
-- **Imágenes / Volúmenes / Redes** — pestañas para listar, descargar, inspeccionar y eliminar.
-- **Sistema** — información del host y del demonio, además del botón de limpieza.
+- **Contenedores** — tarjetas de resumen y la tabla principal. Botones por fila para iniciar/detener/reiniciar/pausar, logs, estadísticas, inspección, procesos y terminal.
+- **Imágenes / Volúmenes / Redes** — una vista para cada uno, para listar y eliminar; las imágenes también se pueden descargar.
+- **Sistema** — información del host y del demonio Docker.
 - **Servidor** — estado del host: CPU, memoria, disco, temperaturas y gráfica histórica. Dentro del contenedor, CPU, carga, memoria, E/S de disco y temperaturas son las del host (`/proc` y `/sys` no se aíslan por contenedor). No se muestran el tráfico de red ni los procesos del host: en modo bridge el contenedor solo ve los suyos. Las temperaturas necesitan un sensor expuesto en `/sys/class/hwmon`; las máquinas virtuales no suelen tenerlo.
-- **Limpiar** — botón de la cabecera que muestra las imágenes y volúmenes viejos sin usar antes de borrarlos. La antigüedad por defecto es `[limpieza] dias_por_defecto` en `config.ini`.
-- **Ajustes** — botón del engranaje en la cabecera. Vista de solo lectura de la configuración en vigor (`config.ini` y `.env`), agrupada en *Cuenta y seguridad*, *HTTPS*, *Avisos*, *Actualizaciones* y *Servidor y limpieza*, con las acciones relacionadas: cambiar la contraseña, mensaje de prueba de Telegram, comprobar/lanzar la actualización y abrir la ventana de limpieza. Los valores se siguen cambiando en `config.ini` / `.env` y se aplican al reiniciar. El token de Telegram nunca llega al navegador, ni enmascarado.
+- **Actividad / Conexiones** — lo que pasa en el servidor ahora mismo y el historial de quién se conecta a qué.
+- **Limpieza** — muestra las imágenes y volúmenes viejos sin usar antes de borrarlos, e incluye el botón de prune. La antigüedad por defecto es `[limpieza] dias_por_defecto` en `config.ini`.
+- **Ajustes** — al pie del menú lateral. Vista de solo lectura de la configuración en vigor (`config.ini` y `.env`), agrupada en *Cuenta y seguridad*, *HTTPS*, *Avisos*, *Actualizaciones* y *Servidor y limpieza*, con las acciones relacionadas: cambiar la contraseña, mensaje de prueba de Telegram, comprobar/lanzar la actualización y abrir la vista Limpieza. Los valores se siguen cambiando en `config.ini` / `.env` y se aplican al reiniciar. El token de Telegram nunca llega al navegador, ni enmascarado.
 
 Si otro equipo de la red no conecta, abre los dos puertos en el firewall del servidor (`sudo ufw allow 3080/tcp && sudo ufw allow 3443/tcp`).
 

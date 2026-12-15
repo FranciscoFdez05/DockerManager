@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.3.0-blue" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.4.0-blue" alt="Version"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -50,10 +50,10 @@
 
 ### System
 - Host stats bar (CPU%, RAM, disk and CPU temperature when available) updated every 4 seconds via `psutil`
-- **Server** window: live host status refreshed every 3 seconds while open: CPU (total, per core, frequency, load average), RAM and swap, disk usage and read/write speed, temperatures and fans, uptime, plus a CPU / RAM / temperature history chart. Values turn amber or red past their thresholds
+- **Server** view: live host status refreshed every 3 seconds while open: CPU (total, per core, frequency, load average), RAM and swap, disk usage and read/write speed, temperatures and fans, uptime, plus a CPU / RAM / temperature history chart. Values turn amber or red past their thresholds
 - Docker daemon info: version, OS, kernel, architecture, storage driver
 - One-click prune: stopped containers, dangling images, unused volumes, orphaned networks
-- **Clean up** window: lists images and volumes not used by any container (not even a stopped one) and older than N days (default 30), lets you pick images, volumes or both, and deletes only those
+- **Cleanup** view: lists images and volumes not used by any container (not even a stopped one) and older than N days (default 30), lets you pick images, volumes or both, and deletes only those
 
 ### Security
 - Session cookie: `HttpOnly`, `SameSite=Strict`; the session expires server-side and survives container restarts (only its HMAC is stored in the data volume); logout and password changes invalidate it
@@ -64,23 +64,23 @@
 - WebSockets (logs, stats, terminal) reject handshakes whose `Origin` does not match the host
 - CDN scripts and styles pinned with Subresource Integrity (`integrity`)
 - Container runs as a non-root user with a read-only filesystem, `cap_drop: ALL` and `no-new-privileges`
-- `pid: host` (for the Connections and Activity windows) lets the app see every host process and its arguments. With the Docker socket mounted it was already root-equivalent, so the added risk is small; remove that line and set `[registro] conexiones = false` if you do not want it. If the Docker daemon uses `userns-remap`, the container will not start with `pid: host`: remove the line
+- `pid: host` (for the Connections and Activity views) lets the app see every host process and its arguments. With the Docker socket mounted it was already root-equivalent, so the added risk is small; remove that line and set `[registro] conexiones = false` if you do not want it. If the Docker daemon uses `userns-remap`, the container will not start with `pid: host`: remove the line
 - XSS mitigation: all dynamic content escaped; CSP headers
 - Anti-clickjacking: `X-Frame-Options: DENY`
 - MIME sniffing prevention: `X-Content-Type-Options: nosniff`
 - Timing-safe credential comparison via `secrets.compare_digest()`
 
 ### Connections and audit log
-- **Connections** window with three tabs: **By container** (which IPs connect to each container), **By IP** (which containers each IP connects to) and **Panel** (who used DockerManager and what they did)
+- **Connections** view with three tabs: **By container** (which IPs connect to each container), **By IP** (which containers each IP connects to) and **Panel** (who used DockerManager and what they did)
 - Every few seconds (15 by default) the app reads the TCP sockets of each running container (`/proc/<pid>/net/tcp` and `tcp6`) and of the host itself (SSH and other non-container services). Each connection is classified as incoming (to a listening port) or outgoing, and IPs that belong to another container are labelled with its name
 - Every request to the panel is logged with its client IP, route, target container and HTTP status, including failed logins and requests rejected for lack of session. Changes (start, stop, delete...), terminals and log streams are also kept one by one with date and duration
 - Stored in SQLite (`registro.db` in the data volume), aggregated so the UI polling does not pile up rows. Anything not seen for 30 days is deleted (IPs are personal data), and each table is capped at 200,000 rows. Requests that never reach a known route (no session, 404) are grouped as `/api/*` so made-up URLs cannot create new rows
 - Limitations: it is sampling, so a connection shorter than the interval may be missed (closing connections in `TIME_WAIT` are counted, which catches most short requests). Behind a reverse proxy you see the proxy's IP; the bundled Caddy container shows the real client IPs of the panel. Containers with `network_mode: host` appear under the host. TCP only
 
 ### Real-time activity
-- **Activity** window with four tabs, refreshed every 3 seconds: **Summary**, **Processes**, **Connections** and **Traffic**. It can be paused
+- **Activity** view with four tabs, refreshed every 3 seconds: **Summary**, **Processes**, **Connections** and **Traffic**. It can be paused
 - Host processes with PID, container, UID, CPU (100% = one core), RAM, threads, state and age, sortable and filterable
-- TCP connections open right now, with their state and classified as LAN, Internet or Docker. The history lives in the Connections window
+- TCP connections open right now, with their state and classified as LAN, Internet or Docker. The history lives in the Connections view
 - IPs with the most connections to and from the server, and network speed per container and per interface
 - Process arguments never leave the server unless you enable `[actividad] mostrar_argumentos`: they often carry passwords or tokens
 - Limitations: it relies on `pid: host` and asks for no further privileges, so bytes are known per container and per interface, not per IP, and each connection is attributed to a container, not to a process. A public IPv6 address from your own LAN is shown as Internet. TCP only
@@ -166,7 +166,7 @@ Everything is set in `config.ini`. Environment variables (`DATA_DIR`, `PORT`, `H
 | `security` | `trusted_proxies` | empty | Comma-separated IPs, CIDRs or host names of reverse proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are trusted. Host names are re-resolved every 30 s. Docker sets `TRUSTED_PROXIES=caddy` |
 | `servidor` | `temperatura_aviso` | `70` | Warning temperature (°C) when the sensor does not publish its own |
 | `servidor` | `temperatura_critica` | `85` | Critical temperature (°C) when the sensor does not publish its own |
-| `servidor` | `ruta_disco` | `/` | Path whose filesystem the Server window measures |
+| `servidor` | `ruta_disco` | `/` | Path whose filesystem the Server view measures |
 | `registro` | `auditoria` | `true` | Log every request to the panel (IP, route, container, status) |
 | `registro` | `conexiones` | `true` | Sample the TCP connections of each container and of the host. Needs `pid: host` in `docker-compose.yml` |
 | `registro` | `intervalo_conexiones_segundos` | `15` | Sampling interval |
@@ -235,7 +235,7 @@ Caddy runs as root inside its container, like in the other two projects. The off
 ./docker-update.sh
 ```
 
-**From the web UI** — click the version badge in the header (`v1.3.0`) to open the update
+**From the web UI** — click the version badge in the header (`v1.4.0`) to open the update
 dropdown: installed vs. latest published version (read from `version.py` on the GitHub
 branch), **Check versions** and **Update now**. A dot appears on the badge when a new version
 is out. Both buttons open the update window, with both versions and the release notes of
@@ -272,14 +272,15 @@ docker compose down
 
 Open `http://<host-ip>:<port>` from any device on the same network (default port `3080`, change it in **Settings → HTTPS** or `config.ini` and re-run `./docker-up.sh`). On first launch, you will be prompted to create an admin account. Credentials are stored persistently in a Docker volume (`dockermanager-data`).
 
-From there:
+The side menu picks which view fills the main area. Each view has its own URL (`#/contenedores`, `#/servidor`, `#/actividad`...), so reload, back, bookmarks and opening two views in separate tabs all work. On narrow screens the menu folds behind the header button.
 
-- **Containers** — the main table. Buttons per row for start/stop/restart/pause; click a container to open logs, terminal, stats, or inspect.
-- **Images / Volumes / Networks** — tabs to list, pull, inspect, and delete.
-- **System** — host and daemon info, plus the prune button.
+- **Containers** — overview cards and the main table. Buttons per row for start/stop/restart/pause, logs, stats, inspect, processes and terminal.
+- **Images / Volumes / Networks** — one view each to list and delete; images can also be pulled.
+- **System** — host and Docker daemon info.
 - **Server** — host status: CPU, memory, disk, temperatures and history chart. Running in the container, CPU, load, memory, disk I/O and temperatures are the host's (`/proc` and `/sys` are not isolated per container). Host network traffic and processes are not shown: in bridge mode the container only sees its own. Temperatures need a hardware sensor exposed in `/sys/class/hwmon`; virtual machines usually have none.
-- **Clean up** — header button that previews old unused images/volumes before deleting them. The default age is `[limpieza] dias_por_defecto` in `config.ini`.
-- **Settings** — gear button in the header. Read-only view of the configuration in force (`config.ini` and `.env`), grouped into *Account and security*, *HTTPS*, *Alerts*, *Updates* and *Server and cleanup*, plus the related actions: change password, Telegram test message, check/run update and open the clean-up window. Values are still changed in `config.ini` / `.env` and applied on restart. The Telegram token is never sent to the browser, not even masked.
+- **Activity / Connections** — what is happening on the server right now, and the history of who connects to what.
+- **Cleanup** — previews old unused images/volumes before deleting them, and holds the prune button. The default age is `[limpieza] dias_por_defecto` in `config.ini`.
+- **Settings** — at the bottom of the side menu. Read-only view of the configuration in force (`config.ini` and `.env`), grouped into *Account and security*, *HTTPS*, *Alerts*, *Updates* and *Server and cleanup*, plus the related actions: change password, Telegram test message, check/run update and open the Cleanup view. Values are still changed in `config.ini` / `.env` and applied on restart. The Telegram token is never sent to the browser, not even masked.
 
 If another machine on the LAN cannot connect, open both ports in the server's firewall (`sudo ufw allow 3080/tcp && sudo ufw allow 3443/tcp`).
 
