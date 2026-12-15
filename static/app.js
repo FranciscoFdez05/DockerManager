@@ -144,6 +144,8 @@ const UPDATE_POLL_MS = 2000;
 const UPDATE_REQUEST_TIMEOUT_MS = 20000;
 // El vigilante pasa cada 30 s: el doble y algo sin recogerla ya es raro.
 const UPDATE_SLOW_PICKUP_MS = 75 * 1000;
+// Reinicio más comprobación y vuelta atrás, con margen: más tiempo sin respuesta ya es raro.
+const UPDATE_SLOW_RESTART_MS = 5 * 60 * 1000;
 const upd = {
   installed: null, published: null, hasNew: null, mine: null, poll: null, last: null,
   progress: null, ticker: null, notesKey: null,
@@ -631,6 +633,11 @@ async function pollUpdate() {
     const { paso } = upd.progress;
     if (paso >= UPDATE_BUILD_STEP) {
       setUpdateProgress({ phase: 'restart', paso: Math.max(paso, UPDATE_RESTART_STEP), titulo: '' });
+      if (Date.now() - upd.progress.starts[updateStepIndex(upd.progress)] > UPDATE_SLOW_RESTART_MS) {
+        updateMsg('DockerManager lleva demasiado sin responder. Compruébalo en el servidor: docker ps -a y journalctl -u dockermanager-actualizador', 'error');
+      }
+    } else {
+      updateMsg('Sin conexión con DockerManager: el paso que ves puede no ser el actual. Se sigue reintentando.', 'error');
     }
     return;
   }

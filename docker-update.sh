@@ -67,6 +67,7 @@ fi
 SERVICIO="dockermanager"
 IMAGEN="dockermanager"
 ESPERA_SALUD=60   # segundos que se le dan a la versión nueva para responder
+ESPERA_DESCARGA=180   # segundos que se le dan al git pull lanzado desde la web
 
 version_del_codigo() {
     sed -n 's/^__version__ = "\(.*\)"/\1/p' version.py 2>/dev/null | head -n 1
@@ -146,10 +147,31 @@ VERSION_ANTERIOR=$(version_en_marcha)
 echo "Versión instalada: $VERSION_ANTERIOR"
 
 # ── 2. Traer los cambios ──────────────────────────────────────────────────────
+# git no tiene tiempo límite: si la red se corta a mitad, espera sin fin y la web
+# se queda en este paso. Solo se limita lo que lanza el vigilante; a mano se ve y
+# se corta con Ctrl+C, que bajo timeout no llegaría a git.
+descargar() {
+    if [ -n "$DM_PROGRESO" ] && command -v timeout >/dev/null 2>&1; then
+        timeout -k 10 "$ESPERA_DESCARGA" git pull --ff-only
+    else
+        git pull --ff-only
+    fi
+}
+
 if [ "$SIN_PULL" -eq 0 ]; then
     paso "Descargando la versión nueva"
     progreso 2 "Descargando la versión nueva"
-    git pull --ff-only
+    codigo_descarga=0
+    descargar || codigo_descarga=$?
+    if [ "$codigo_descarga" -ne 0 ]; then
+        # 124: timeout lo cortó; 137: además hubo que matarlo.
+        case "$codigo_descarga" in
+            124|137) error "La descarga no ha terminado en ${ESPERA_DESCARGA}s. Comprueba la conexión del servidor con GitHub: git ls-remote origin" ;;
+            *) error "No se pudo descargar la versión nueva (git pull, código $codigo_descarga)." ;;
+        esac
+        echo "No se ha tocado el contenedor: sigue en marcha la $VERSION_ANTERIOR." >&2
+        exit "$codigo_descarga"
+    fi
 fi
 
 VERSION_NUEVA=$(version_del_codigo)

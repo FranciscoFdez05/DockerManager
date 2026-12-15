@@ -3,6 +3,12 @@
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 `docker-update.sh` imprime la primera sección al actualizar.
 
+## [1.4.1] - 2026-12-15
+
+### Corregido
+- Si el servidor perdía la red durante la descarga, la actualización lanzada desde la web podía quedarse en ese paso sin fin, porque `git pull` no tiene tiempo límite. Ahora se corta a los 3 minutos, el contenedor en marcha no se toca, la ventana explica el motivo y se puede reintentar.
+- La ventana de actualización seguía mostrando el último paso conocido, con el reloj en marcha, aunque hubiera perdido la conexión con DockerManager. Ahora lo avisa, y también si el reinicio se alarga más de 5 minutos.
+
 ## [1.4.0] - 2026-12-15
 
 ### Añadido

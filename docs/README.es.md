@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.4.0-blue" alt="Versión"></a>
+  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.4.1-blue" alt="Versión"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -234,7 +234,7 @@ Caddy corre como root dentro de su contenedor, como en los otros dos proyectos. 
 ./docker-update.sh
 ```
 
-**Desde la web** — pulsa la versión de la cabecera (`v1.4.0`) y se abre el desplegable de
+**Desde la web** — pulsa la versión de la cabecera (`v1.4.1`) y se abre el desplegable de
 actualización: versión instalada y última publicada (leída del `version.py` de la rama en
 GitHub), **Comprobar versiones** y **Actualizar ahora**. Si hay versión nueva, la versión lleva
 un punto ámbar. Los dos botones abren la ventana de actualización, con las dos versiones y las
@@ -255,6 +255,9 @@ con lo que tardó cada uno. Se puede cerrar (la actualización sigue en el servi
 con **Ver cómo va** en la versión. Al terminar ofrece **Recargar**. Si la versión nueva no arranca,
 el script vuelve a la que estaba en marcha, y la ventana muestra el paso que falló, la salida del
 script y **Reintentar**.
+
+> Si la descarga no termina en 3 minutos (por ejemplo, servidor sin red), la actualización se corta
+> con un error, el contenedor en marcha no se toca y la ventana ofrece **Reintentar**.
 
 > Si instalaste el vigilante con la 1.2.0 o una anterior, vuelve a ejecutar el instalador una vez
 > después de actualizar: la unidad de systemd lanza ahora el script con `sh` y ya no depende de su

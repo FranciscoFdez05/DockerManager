@@ -45,7 +45,11 @@ esac
 exit 0
 """
 
+# CUELGA_PULL: el pull no termina, como con la red cortada a mitad.
+# FALLA_PULL: el pull sale con error.
 GIT_FALSO = r"""#!/bin/sh
+[ "$1" = pull ] && [ -n "$CUELGA_PULL" ] && exec sleep 60
+[ "$1" = pull ] && [ -n "$FALLA_PULL" ] && exit 1
 [ "$1" = pull ] && echo '__version__ = "1.3.0"' > version.py
 exit 0
 """
@@ -68,6 +72,7 @@ def proyecto(tmp_path: Path) -> Path:
         ('if [ ! -S "$DOCKER_SOCK" ]', 'if [ ! -e "$DOCKER_SOCK" ]'),
         ("DOCKER_SOCK=/var/run/docker.sock", "DOCKER_SOCK=falso/socket"),
         ("ESPERA_SALUD=60", "ESPERA_SALUD=1"),
+        ("ESPERA_DESCARGA=180", "ESPERA_DESCARGA=5"),
     ):
         assert original in guion
         guion = guion.replace(original, cambiado)
@@ -156,6 +161,29 @@ def testUpFallidoVuelveAtrasYNoSeDaPorBueno(proyecto):
     assert _estado(proyecto)["estado"] == "fallo"
     assert _enMarcha(proyecto) == "1.2.0"
     assert _progresos(proyecto)[-1]["volviendo"] is True
+
+
+@pytest.mark.skipif(shutil.which("timeout") is None, reason="hace falta timeout (coreutils)")
+def testDescargaColgadaSeCortaYSePuedeReintentar(proyecto):
+    inicio = time.monotonic()
+    _pasada(proyecto, CUELGA_PULL="1")
+    assert time.monotonic() - inicio < 45
+    estado = _estado(proyecto)
+    assert estado["estado"] == "fallo"
+    assert "La descarga no ha terminado" in estado["detalle"]
+    assert _enMarcha(proyecto) == "1.2.0"
+    assert "compose" not in (proyecto / "falso/llamadas").read_text(encoding="utf-8")
+    _pasada(proyecto)
+    assert _estado(proyecto)["estado"] == "ok"
+    assert _enMarcha(proyecto) == "1.3.0"
+
+
+def testDescargaFallidaNoTocaElContenedor(proyecto):
+    _pasada(proyecto, FALLA_PULL="1")
+    estado = _estado(proyecto)
+    assert (estado["estado"], estado["codigo"]) == ("fallo", 1)
+    assert "No se pudo descargar" in estado["detalle"]
+    assert _enMarcha(proyecto) == "1.2.0"
 
 
 def _crearCerrojo(proyecto: Path, pid: str | None, minutos: int = 0) -> Path:
