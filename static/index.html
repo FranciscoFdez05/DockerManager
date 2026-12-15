@@ -93,7 +93,7 @@
           <button id="vp-update-btn" class="vp-primary" type="button" onclick="requestUpdate()">Actualizar ahora</button>
           <button id="vp-check-btn" class="vp-secondary" type="button" onclick="checkUpdate()">Comprobar versiones</button>
         </div>
-        <div id="vp-progress" class="upd-progress compact hidden" aria-live="polite"></div>
+        <div id="vp-progress" class="upd-progress compact hidden"></div>
         <div id="vp-msg" class="vp-msg"></div>
         <details id="vp-detail" class="vp-detail hidden">
           <summary>Salida de la última actualización</summary>
@@ -113,6 +113,14 @@
         <button class="hdr-btn" onclick="openSystemInfo()" title="Información de Docker" aria-label="Sistema">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
           <span class="btn-label">Sistema</span>
+        </button>
+        <button class="hdr-btn" onclick="openConnections()" title="Quién se conecta a cada contenedor y al panel" aria-label="Conexiones">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="5" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M7.3 11 16.7 6M7.3 13l9.4 5"/></svg>
+          <span class="btn-label">Conexiones</span>
+        </button>
+        <button class="hdr-btn" onclick="openActivity()" title="Procesos, conexiones abiertas y tráfico en tiempo real" aria-label="Actividad">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>
+          <span class="btn-label">Actividad</span>
         </button>
       </div>
 
@@ -397,6 +405,80 @@
     </div>
   </div>
 
+  <!-- ── Modal: Conexiones ── -->
+  <div id="conn-modal" class="modal hidden">
+    <div class="modal-content modal-lg">
+      <div class="modal-header">
+        <div class="modal-title"><span class="modal-label">Conexiones</span></div>
+        <div class="modal-actions">
+          <button onclick="loadConnections()">&#x21BA; Actualizar</button>
+          <button class="btn-close" onclick="closeModal('conn-modal')">&#x2715; Cerrar</button>
+        </div>
+      </div>
+      <div class="pull-body conn-body">
+        <div class="conn-tabs" role="tablist">
+          <button class="conn-tab active" data-tab="contenedor" role="tab" onclick="setConnTab('contenedor')">Por contenedor</button>
+          <button class="conn-tab" data-tab="ip" role="tab" onclick="setConnTab('ip')">Por IP</button>
+          <button class="conn-tab" data-tab="panel" role="tab" onclick="setConnTab('panel')">Panel</button>
+        </div>
+        <p id="conn-hint" class="modal-hint"></p>
+        <div class="cleanup-controls">
+          <input id="conn-filter" type="search" class="form-input conn-filter" placeholder="Filtrar por IP, contenedor o ruta" oninput="renderConnections()" />
+          <label id="conn-dir-wrap">Dirección
+            <select id="conn-dir" class="form-input" onchange="renderConnections()">
+              <option value="entrante">Entrantes</option>
+              <option value="saliente">Salientes</option>
+              <option value="">Todas</option>
+            </select>
+          </label>
+        </div>
+        <div id="conn-list" class="conn-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── Modal: Actividad ── -->
+  <div id="act-modal" class="modal hidden">
+    <div class="modal-content modal-lg act-modal">
+      <div class="modal-header">
+        <div class="modal-title"><span class="modal-label">Actividad del servidor</span></div>
+        <div class="modal-actions">
+          <span id="act-updated" class="dim srv-updated"></span>
+          <button id="act-pause" onclick="toggleActivityPause()">Pausar</button>
+          <button class="btn-close" onclick="closeModal('act-modal')">&#x2715; Cerrar</button>
+        </div>
+      </div>
+      <div class="pull-body conn-body">
+        <div class="conn-tabs" role="tablist">
+          <button class="conn-tab active" data-tab="resumen" role="tab" onclick="setActivityTab('resumen')">Resumen</button>
+          <button class="conn-tab" data-tab="procesos" role="tab" onclick="setActivityTab('procesos')">Procesos</button>
+          <button class="conn-tab" data-tab="conexiones" role="tab" onclick="setActivityTab('conexiones')">Conexiones</button>
+          <button class="conn-tab" data-tab="trafico" role="tab" onclick="setActivityTab('trafico')">Tráfico</button>
+        </div>
+        <p id="act-hint" class="modal-hint"></p>
+        <div id="act-controls" class="cleanup-controls">
+          <input id="act-filter" type="search" class="form-input conn-filter" aria-label="Filtrar" oninput="renderActivity()" />
+          <label id="act-dir-wrap">Dirección
+            <select id="act-dir" class="form-input" onchange="renderActivity()">
+              <option value="">Todas</option>
+              <option value="entrante">Entrantes</option>
+              <option value="saliente">Salientes</option>
+            </select>
+          </label>
+          <label id="act-scope-wrap">Red
+            <select id="act-scope" class="form-input" onchange="renderActivity()">
+              <option value="">Todas</option>
+              <option value="lan">Red local</option>
+              <option value="internet">Internet</option>
+              <option value="docker">Docker</option>
+            </select>
+          </label>
+        </div>
+        <div id="act-list" class="conn-list"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- ── Modal: Servidor ── -->
   <div id="server-modal" class="modal hidden">
     <div class="modal-content modal-server">
@@ -459,15 +541,20 @@
           <span id="um-status-text"></span>
           <span id="um-checked" class="um-checked"></span>
         </div>
-        <div id="um-notes" class="um-notes hidden"></div>
+        <div id="um-progress" class="upd-progress hidden"></div>
         <div id="um-warning" class="vp-warning hidden"></div>
+        <details id="um-detail" class="vp-detail hidden">
+          <summary>Salida de la última actualización</summary>
+          <pre id="um-detail-text"></pre>
+        </details>
+        <div id="um-notes" class="um-notes hidden"></div>
         <p id="um-explain" class="um-explain"></p>
-        <div id="um-progress" class="upd-progress hidden" aria-live="polite"></div>
-        <div id="um-msg" class="vp-msg"></div>
+        <div id="um-msg" class="vp-msg" role="status"></div>
         <div class="um-actions">
           <button type="button" onclick="closeModal('update-modal')">Cerrar</button>
           <button id="um-check-btn" type="button" onclick="checkUpdate()">Comprobar otra vez</button>
           <button id="um-update-btn" class="vp-primary" type="button" onclick="confirmUpdate()">Actualizar ahora</button>
+          <button id="um-reload-btn" class="vp-primary hidden" type="button" onclick="location.reload()">Recargar</button>
         </div>
       </div>
     </div>
@@ -594,6 +681,10 @@
           <button type="button" class="st-nav-item" data-section="cuenta" onclick="showSettingsSection('cuenta')">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
             Cuenta y seguridad
+          </button>
+          <button type="button" class="st-nav-item" data-section="https" onclick="showSettingsSection('https')">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+            HTTPS
           </button>
           <button type="button" class="st-nav-item" data-section="avisos" onclick="showSettingsSection('avisos')">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>

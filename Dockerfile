@@ -12,7 +12,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py config.py version.py actualizacion.py limpieza.py servidor.py telegrama.py avisos.py configTelegram.py ajustes.py seguridad.py clienteDocker.py config.ini ./
+COPY main.py config.py version.py actualizacion.py limpieza.py servidor.py telegrama.py avisos.py configTelegram.py ajustes.py seguridad.py tls.py clienteDocker.py registro.py conexiones.py auditoria.py tareas.py ritmos.py procesos.py trafico.py config.ini ./
 COPY static/ ./static/
 
 # Usuario sin privilegios por defecto. docker-compose.yml lo sustituye por el
@@ -21,10 +21,10 @@ COPY static/ ./static/
 RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin dockermanager
 USER 10001
 
-EXPOSE 3000
+EXPOSE 3080
 
 # /api/health es público y comprueba la conexión con el daemon de Docker.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD python -c "import os,urllib.request; urllib.request.urlopen('http://localhost:%s/api/health' % os.environ.get('PORT', '3000'), timeout=3)"
+  CMD python -c "import os,urllib.request; urllib.request.urlopen('http://localhost:%s/api/health' % os.environ.get('PORT', '3080'), timeout=3)"
 
 CMD ["python", "main.py"]

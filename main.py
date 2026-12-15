@@ -3,6 +3,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
 from fastapi.middleware.gzip import GZipMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import HTTPConnection
 import docker
 import docker.errors
 import asyncio
@@ -18,6 +19,7 @@ import bcrypt
 from collections import defaultdict
 from datetime import datetime, timezone
 from functools import lru_cache
+from typing import Callable
 import config as cfg_ini
 import actualizacion
 import servidor
@@ -27,6 +29,16 @@ import avisos
 import configTelegram
 import ajustes
 import seguridad
+import tls
+import registro
+import conexiones
+import auditoria
+import tareas
+import procesos
+import trafico
+import logging
+import sqlite3
+import time
 from clienteDocker import proveedor as dockerProveedor
 from contextlib import asynccontextmanager
 from version import __version__
@@ -34,9 +46,13 @@ from version import __version__
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Arranca y detiene los hilos de Telegram junto con la app."""
+    """Arranca y detiene los hilos de Telegram y del registro de actividad junto con la app."""
     _iniciarTelegram()
+    _iniciarRegistro()
+    # En un hilo: espera a que Caddy escuche sin retrasar el arranque.
+    _servicioTls.convergerEnSegundoPlano()
     yield
+    _detenerRegistro()
     _detenerTelegram()
     dockerProveedor.cerrar()
 
@@ -94,16 +110,45 @@ def _new_token() -> str:
     return _sesion.crear()
 
 
-def _set_session_cookie(response: Response, token: str) -> None:
-    response.set_cookie(cfg_ini.SESSION_COOKIE_NAME, token, httponly=True, samesite="strict",
-                        max_age=cfg_ini.SESSION_MAX_AGE_SECONDS)
+# Una cookie por esquema, como en httpWebServer. Por HTTPS va con Secure y otro
+# nombre; por el puerto HTTP (siempre en claro, el acceso de rescate) sin
+# Secure. Con un solo nombre, la Secure emitida por HTTPS impediría al navegador
+# guardar la de HTTP (las cookies no distinguen puertos) y el login por HTTP
+# entraría en bucle.
+SUFIJO_COOKIE_HTTPS = "_https"
+
+
+def _es_https(conexion: HTTPConnection) -> bool:
+    """True si el navegador llegó por HTTPS (vale para peticiones y WebSockets).
+
+    Sin extremo TCP ni URL (un objeto parcial) se trata como HTTP: es la
+    cookie sin Secure, la del acceso que siempre existe.
+    """
+    cliente = getattr(conexion, "client", None)
+    esquema = getattr(getattr(conexion, "url", None), "scheme", "")
+    return seguridad.esConexionHttps(cliente.host if cliente else None,
+                                     conexion.headers, list(_proxies_confiables), esquema)
+
+
+def _nombre_cookie(conexion: HTTPConnection) -> str:
+    base = cfg_ini.SESSION_COOKIE_NAME
+    return base + SUFIJO_COOKIE_HTTPS if _es_https(conexion) else base
+
+
+def _cookie_sesion(conexion: HTTPConnection) -> str | None:
+    return conexion.cookies.get(_nombre_cookie(conexion))
+
+
+def _set_session_cookie(response: Response, token: str, request: Request) -> None:
+    response.set_cookie(_nombre_cookie(request), token, httponly=True, samesite="strict",
+                        max_age=cfg_ini.SESSION_MAX_AGE_SECONDS, secure=_es_https(request))
 
 
 # ── Rate limiting anti-fuerza-bruta ───────────────────────────────────────────
 MAX_ATTEMPTS = cfg_ini.MAX_LOGIN_ATTEMPTS
 LOCKOUT_MIN = cfg_ini.LOCKOUT_MINUTES
 _limitador = seguridad.LimitadorIntentos(MAX_ATTEMPTS, LOCKOUT_MIN * 60)
-_proxies_confiables = seguridad.parsearProxies(cfg_ini.proxiesConfiables)
+_proxies_confiables = seguridad.ProxiesConfiables(cfg_ini.proxiesConfiables)
 
 
 def _is_locked(ip: str) -> bool:
@@ -120,7 +165,7 @@ def _clear_attempts(ip: str):
 
 def _client_ip(request: Request) -> str:
     return seguridad.ipCliente(request.client.host if request.client else None,
-                               request.headers, _proxies_confiables)
+                               request.headers, list(_proxies_confiables))
 
 
 # ── Middleware: cabeceras de seguridad ────────────────────────────────────────
@@ -138,13 +183,16 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["X-XSS-Protection"] = "0"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         cdn = cfg_ini.CDN_JSDELIVR
+        # «Comprobar en este aparato» (Ajustes > HTTPS) hace un fetch al puerto
+        # HTTPS, que es otro origen: sin abrirlo aquí la CSP lo bloquearía.
+        prueba = f" {_origen_prueba_https(request)}" if _servicioTls.gestionado() else ""
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
             f"script-src 'self' 'unsafe-inline' {cdn}; "
             f"style-src 'self' 'unsafe-inline' {cdn}; "
             f"font-src 'self' {cdn} data:; "
             "img-src 'self' data:; "
-            "connect-src 'self' ws: wss:;"
+            f"connect-src 'self' ws: wss:{prueba};"
         )
         return response
 
@@ -160,7 +208,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         cfg = load_config()
         if not cfg:
             return JSONResponse({"detail": "Setup requerido"}, status_code=403)
-        if not _sesion_valida(request.cookies.get(cfg_ini.SESSION_COOKIE_NAME)):
+        if not _sesion_valida(_cookie_sesion(request)):
             return JSONResponse({"detail": "No autorizado"}, status_code=401)
         return await call_next(request)
 
@@ -169,6 +217,83 @@ app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(AuthMiddleware)
 # app.js y style.css pesan decenas de KB; JSON pequeños no compensa comprimirlos.
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+# ── Registro de actividad ─────────────────────────────────────────────────────
+# Ver registro.py (SQLite), conexiones.py (sockets de cada contenedor) y
+# auditoria.py (peticiones al panel). La base de datos se abre al primer uso.
+logger = logging.getLogger(__name__)
+_nombresContenedores = conexiones.NombresContenedores(lambda: dockerProveedor.obtener().api.containers(all=True))
+_registro = registro.RegistroActividad(os.path.join(DATA_DIR, registro.nombreFichero),
+                                       _nombresContenedores.resolver)
+_lectorProc = conexiones.LectorProc()
+_tareasRegistro: list[tareas.TareaPeriodica] = []
+# None: la primera purga se hace en el primer volcado, sin depender del
+# uptime del host (time.monotonic() puede empezar cerca de 0).
+_purgaRegistro: dict[str, float | None] = {"ultima": None}
+intervaloPurgaSegundos = 3600
+
+
+def _registroAuditoria() -> registro.RegistroActividad | None:
+    return _registro if cfg_ini.registroAuditoria else None
+
+
+# El último middleware añadido es el más externo: así ve también lo que corta
+# AuthMiddleware (401) y las cabeceras ya puestas no le afectan.
+app.add_middleware(auditoria.MiddlewareAuditoria, obtenerRegistro=_registroAuditoria,
+                   ipCliente=lambda ip, cabeceras: seguridad.ipCliente(ip, cabeceras, list(_proxies_confiables)))
+
+
+def _mantenerRegistro() -> None:
+    """Vuelca lo pendiente, aplica el tope de filas y, una vez por hora, borra lo caducado.
+
+    El tope va en cada volcado y no con la purga horaria: una inundación de
+    peticiones podría meter millones de filas en una hora.
+    """
+    _registro.volcar()
+    _registro.limitarFilas(cfg_ini.registroMaxFilas)
+    ahora = time.monotonic()
+    ultima = _purgaRegistro["ultima"]
+    if ultima is None or ahora - ultima >= intervaloPurgaSegundos:
+        _purgaRegistro["ultima"] = ahora
+        _registro.purgar(cfg_ini.registroRetencionDias)
+
+
+def _motivoSinConexiones() -> str | None:
+    """Por qué no se están muestreando las conexiones, o ``None`` si se hace."""
+    if not cfg_ini.registroConexiones:
+        return "Desactivado en config.ini ([registro] conexiones = false)"
+    try:
+        _lectorProc.comprobar()
+    except conexiones.ProcNoDisponible as e:
+        return str(e)
+    return None
+
+
+def _iniciarRegistro() -> None:
+    """Arranca el volcado del registro y, si se puede, el muestreo de conexiones."""
+    _tareasRegistro.append(tareas.TareaPeriodica("registro-volcado", _mantenerRegistro,
+                                                 cfg_ini.registroVolcadoSegundos))
+    motivo = _motivoSinConexiones()
+    if motivo:
+        logger.warning("Registro de conexiones inactivo: %s", motivo)
+    else:
+        muestreador = conexiones.Muestreador(dockerProveedor.obtener, _registro.registrarConexiones,
+                                             _lectorProc, _nombresContenedores)
+        _tareasRegistro.append(tareas.TareaPeriodica("registro-conexiones", muestreador.muestrear,
+                                                     cfg_ini.registroIntervaloConexiones))
+    for tarea in _tareasRegistro:
+        tarea.iniciar()
+
+
+def _detenerRegistro() -> None:
+    for tarea in _tareasRegistro:
+        tarea.detener()
+    _tareasRegistro.clear()
+    try:
+        _registro.cerrar()
+    except sqlite3.Error as e:
+        logger.error("No se pudo volcar el registro de actividad al apagar: %s", e)
 
 
 # ── Health ────────────────────────────────────────────────────────────────────
@@ -190,7 +315,7 @@ def auth_status(request: Request):
     cfg = load_config()
     if not cfg:
         return {"setup_needed": True, "authenticated": False}
-    authenticated = _sesion_valida(request.cookies.get(cfg_ini.SESSION_COOKIE_NAME))
+    authenticated = _sesion_valida(_cookie_sesion(request))
     return {"setup_needed": False, "authenticated": authenticated}
 
 
@@ -216,7 +341,7 @@ def auth_setup(body: dict, response: Response, request: Request):
     if not _credenciales.crearSiNoExiste({"username": username, "password_hash": hash_password(password)}):
         raise HTTPException(403, "La aplicación ya está configurada")
     _avisar("seguridad", avisos.textoConfiguracionInicial(_client_ip(request)), "configuracion-inicial")
-    _set_session_cookie(response, _new_token())
+    _set_session_cookie(response, _new_token(), request)
     return {"ok": True}
 
 
@@ -249,7 +374,7 @@ def auth_login(body: dict, response: Response, request: Request):
     _clear_attempts(ip)
     _avisar("seguridad", avisos.textoLogin(ip), f"login:{ip}")
     token = _new_token()  # Regenerar token en cada login (anti session-fixation)
-    _set_session_cookie(response, token)
+    _set_session_cookie(response, token, request)
     return {"ok": True}
 
 
@@ -257,6 +382,7 @@ def auth_login(body: dict, response: Response, request: Request):
 def auth_logout(response: Response):
     _sesion.invalidar()  # Invalida la sesión actual, también tras reiniciar
     response.delete_cookie(cfg_ini.SESSION_COOKIE_NAME)
+    response.delete_cookie(cfg_ini.SESSION_COOKIE_NAME + SUFIJO_COOKIE_HTTPS)
     return {"ok": True}
 
 
@@ -281,7 +407,7 @@ def change_password(body: dict, request: Request, response: Response):
     save_config(cfg)
     _avisar("seguridad", avisos.textoCambioPassword(_client_ip(request)), "cambio-password")
     # Token nuevo: si alguien había robado la cookie anterior, deja de valer.
-    _set_session_cookie(response, _new_token())
+    _set_session_cookie(response, _new_token(), request)
     return {"ok": True}
 
 
@@ -308,7 +434,7 @@ def _ws_auth(websocket: WebSocket) -> bool:
     cfg = load_config()
     if not cfg:
         return False
-    return _sesion_valida(websocket.cookies.get(cfg_ini.SESSION_COOKIE_NAME))
+    return _sesion_valida(_cookie_sesion(websocket))
 
 
 # ── Uso de recursos por contenedor ────────────────────────────────────────────
@@ -380,18 +506,54 @@ def _user_ref(ci: dict) -> dict:
 # ── Containers ────────────────────────────────────────────────────────────────
 @app.get("/api/containers")
 def list_containers():
-    return _all_container_infos(get_docker())
+    infos = _all_container_infos(get_docker())
+    # Marca solo los protegidos: la interfaz les quita detener, pausar y
+    # eliminar. El resto de entradas no cambia.
+    for ci in infos:
+        if _es_protegido(ci["name"]):
+            ci["protegido"] = True
+    return infos
+
+
+# ── Contenedores protegidos ───────────────────────────────────────────────────
+# [docker] contenedores_protegidos: por defecto el Caddy propio, que es la
+# puerta de entrada de esta web también por HTTP. Detenerlo, pausarlo,
+# eliminarlo o sacarlo de su red deja la web sin acceso, y desde aquí ya no se
+# podría deshacer. Reiniciarlo sí se permite: vuelve solo, con --resume.
+def _es_protegido(nombre: str) -> bool:
+    return nombre in cfg_ini.contenedoresProtegidos
+
+
+def _exigir_no_protegido(contenedor, accion: str) -> None:
+    """Rechaza con 409 una acción que dejaría la web sin acceso.
+
+    Raises:
+        HTTPException: 409 si el contenedor está en la lista de protegidos.
+    """
+    if _es_protegido(contenedor.name):
+        raise HTTPException(
+            409,
+            f"{contenedor.name} está protegido: es la puerta de entrada de esta web (también por HTTP) "
+            f"y {accion} te dejaría sin acceso. Si de verdad hace falta, hazlo en el servidor con "
+            "docker compose. Reiniciarlo sí se puede desde aquí.",
+        )
 
 
 @app.post("/api/projects/{project}/{op}")
 def project_action(project: str, op: str):
-    """Acción masiva sobre todos los contenedores de un stack de compose."""
+    """Acción masiva sobre todos los contenedores de un stack de compose.
+
+    Al detener se saltan los contenedores protegidos: el stack de
+    DockerManager se detiene entero salvo su proxy.
+    """
     if op not in ("start", "stop", "restart"):
         raise HTTPException(400, "Operación inválida")
     client = get_docker()
     members = client.containers.list(all=True, filters={"label": f"{PROJECT_LABEL}={project}"})
     if not members:
         raise HTTPException(404, "Stack no encontrado")
+    skipped = [c.name for c in members if op == "stop" and _es_protegido(c.name)]
+    members = [c for c in members if c.name not in skipped]
     errors = []
     for c in members:
         try:
@@ -400,7 +562,7 @@ def project_action(project: str, op: str):
             errors.append(f"{c.name}: {e}")
     if errors:
         raise HTTPException(500, "; ".join(errors))
-    return {"status": op, "containers": len(members)}
+    return {"status": op, "containers": len(members), "skipped": skipped}
 
 
 _PORT_PROTOCOLS = {"tcp", "udp", "sctp"}
@@ -502,7 +664,9 @@ def start_container(container_id: str):
 def stop_container(container_id: str):
     client = get_docker()
     try:
-        get_container(client, container_id).stop()
+        contenedor = get_container(client, container_id)
+        _exigir_no_protegido(contenedor, "detenerlo")
+        contenedor.stop()
         return {"status": "stopped"}
     except HTTPException:
         raise
@@ -526,7 +690,9 @@ def restart_container(container_id: str):
 def pause_container(container_id: str):
     client = get_docker()
     try:
-        get_container(client, container_id).pause()
+        contenedor = get_container(client, container_id)
+        _exigir_no_protegido(contenedor, "pausarlo")
+        contenedor.pause()
         return {"status": "paused"}
     except HTTPException:
         raise
@@ -550,7 +716,9 @@ def unpause_container(container_id: str):
 def remove_container(container_id: str):
     client = get_docker()
     try:
-        get_container(client, container_id).remove(force=True)
+        contenedor = get_container(client, container_id)
+        _exigir_no_protegido(contenedor, "eliminarlo")
+        contenedor.remove(force=True)
         return {"status": "removed"}
     except HTTPException:
         raise
@@ -655,8 +823,12 @@ def network_disconnect(container_id: str, body: dict):
     if not network_name:
         raise HTTPException(400, "Se requiere 'network'")
     try:
+        # Sin su red de Compose, Caddy ya no llega a la app.
+        _exigir_no_protegido(get_container(client, container_id), "desconectarlo de una red")
         client.networks.get(network_name).disconnect(container_id)
         return {"status": "disconnected"}
+    except HTTPException:
+        raise
     except docker.errors.NotFound:
         raise HTTPException(404, "Red no encontrada")
     except Exception as e:
@@ -1080,6 +1252,191 @@ def settings_telegram_test():
     if not _telegram.enviarPrueba(ajustes.textoPrueba(__version__, socket.gethostname())):
         raise HTTPException(429, "No se pudo encolar la prueba: hay demasiados avisos pendientes")
     return {"ok": True}
+
+
+# ── HTTPS (Caddy propio) ──────────────────────────────────────────────────────
+# Toda la lógica vive en tls.ServicioTls; aquí solo se traduce HTTP <-> servicio.
+# Los errores del dominio ya traen el mensaje escrito para el administrador.
+NOMBRE_DESCARGA_CA = "dockermanager-ca.crt"
+_servicioTls = tls.ServicioTls(tls.ConfigTls.desdeConfig(cfg_ini))
+_codigosErrorTls: dict[type[tls.ErrorTls], int] = {
+    tls.ErrorValidacion: 400,
+    tls.ErrorConflicto: 409,
+    tls.ErrorCaddy: 502,
+}
+
+
+def _host_actual(request: Request) -> str:
+    """Dirección por la que ha llegado la petición, sin puerto.
+
+    Caddy reenvía el Host original, que es lo que el administrador tiene en
+    la barra del navegador.
+    """
+    return tls.hostSinPuerto(request.headers.get("host"))
+
+
+def _origen_prueba_https(request: Request) -> str:
+    """Origen del puerto HTTPS por la misma dirección que la petición.
+
+    Acaba en la cabecera CSP y el Host lo escribe el cliente: un «;» colaría
+    directivas. Solo se usa si es un nombre o una IP válidos.
+    """
+    nombre = tls.normalizarNombres([_host_actual(request)])
+    return tls.origenHttps(nombre[0] if nombre else "localhost", _servicioTls.config.puertoHttps)
+
+
+def _ejecutar_tls(operacion, accion: str):
+    """Ejecuta una operación del servicio y traduce sus errores a HTTP."""
+    try:
+        return operacion()
+    except tls.ErrorTls as error:
+        logger.warning("[tls] %s rechazado: %s", accion, error.mensaje)
+        raise HTTPException(_codigosErrorTls.get(type(error), 400), error.mensaje)
+    except OSError as error:
+        logger.error("[tls] %s: no se pudo guardar el estado: %s", accion, error)
+        raise HTTPException(500, f"No se pudo guardar el estado del HTTPS: {error}")
+
+
+@app.get("/ca.crt")
+def download_ca():
+    """Certificado raíz de la CA interna de Caddy, para instalarlo en cada aparato.
+
+    Público a propósito, sin sesión: es la única forma de que un aparato nuevo
+    pueda confiar en el servidor. Es la parte pública de la CA (viaja en cada
+    handshake TLS); la clave privada se queda en el volumen de Caddy, que esta
+    aplicación ni siquiera monta.
+    """
+    try:
+        raiz = _servicioTls.raizCa()
+    except tls.ErrorTls:
+        raise HTTPException(404, "Todavía no hay CA: emite el certificado desde Ajustes > HTTPS")
+    # Este tipo MIME es lo que hace que Android ofrezca instalarlo como
+    # certificado y que Safari lo trate como perfil. inline y no attachment:
+    # con attachment Safari lo guarda en Archivos en vez de ofrecer instalarlo.
+    return Response(raiz, media_type="application/x-x509-ca-cert", headers={
+        "Content-Disposition": f'inline; filename="{NOMBRE_DESCARGA_CA}"',
+        "Cache-Control": "no-store",
+    })
+
+
+@app.get("/api/ajustes/https")
+def https_status(request: Request):
+    """Estado del HTTPS para la sección Ajustes > HTTPS."""
+    host = _host_actual(request)
+    return {
+        **_servicioTls.estadoPublico(host),
+        "httpsEnUso": _es_https(request),
+        "origenPrueba": _origen_prueba_https(request),
+        "nombreCa": NOMBRE_DESCARGA_CA,
+    }
+
+
+@app.post("/api/ajustes/https/emitir")
+def https_issue(request: Request):
+    """Emite (o reemite) el certificado para las direcciones de este servidor."""
+    host = _host_actual(request)
+    nombres = _ejecutar_tls(
+        lambda: _servicioTls.emitirCertificado(_servicioTls.nombresSugeridos(host), host), "emitir")
+    return {"ok": True, "nombres": nombres, "activo": _servicioTls.httpsActivo()}
+
+
+@app.post("/api/ajustes/https/activar")
+def https_enable(request: Request):
+    host = _host_actual(request)
+    _ejecutar_tls(lambda: _servicioTls.activar(host), "activar")
+    return {"ok": True, "origen": _origen_prueba_https(request)}
+
+
+@app.post("/api/ajustes/https/desactivar")
+def https_disable():
+    _ejecutar_tls(_servicioTls.desactivar, "desactivar")
+    return {"ok": True}
+
+
+@app.post("/api/ajustes/https/comprobar")
+def https_check(request: Request):
+    """Deja el puerto HTTPS contestando para que el navegador lo pruebe."""
+    _ejecutar_tls(_servicioTls.levantarComprobacion, "comprobar")
+    return {"ok": True, "url": f"{_origen_prueba_https(request)}/api/health"}
+
+
+@app.put("/api/ajustes/https/puertos")
+def https_ports(body: dict):
+    estado = _ejecutar_tls(
+        lambda: _servicioTls.elegirPuertos(body.get("puertoHttp"), body.get("puertoHttps")), "puertos")
+    return {"ok": True, "puertoHttp": estado["puertoHttp"], "puertoHttps": estado["puertoHttps"],
+            "pendientes": _servicioTls.puertosPendientes()}
+
+
+@app.get("/api/ajustes/https/diagnostico")
+def https_diagnostics(request: Request):
+    return _servicioTls.diagnosticar(_host_actual(request))
+
+
+# ── Conexiones y auditoría ────────────────────────────────────────────────────
+# Ventana «Conexiones». Solo lectura; lo escriben el muestreo y el middleware
+# de auditoría (ver «Registro de actividad» más arriba).
+_DIRECCIONES = {conexiones.entrante, conexiones.saliente}
+_LIMITE_POR_DEFECTO = 1000
+
+
+@app.get("/api/conexiones")
+def connections_list(contenedor: str | None = None, ip: str | None = None,
+                     direccion: str | None = None, limite: int = _LIMITE_POR_DEFECTO):
+    """Conexiones TCP vistas en cada contenedor y en el servidor."""
+    if direccion and direccion not in _DIRECCIONES:
+        raise HTTPException(400, "'direccion' debe ser 'entrante' o 'saliente'")
+    try:
+        filas = _registro.consultarConexiones(contenedor, ip, direccion, limite)
+    except sqlite3.Error as e:
+        raise HTTPException(500, f"No se pudo leer el registro de conexiones: {e}")
+    motivo = _motivoSinConexiones()
+    return {"ok": True, "activo": motivo is None, "motivo": motivo,
+            "intervalo_segundos": cfg_ini.registroIntervaloConexiones,
+            "retencion_dias": cfg_ini.registroRetencionDias, "conexiones": filas}
+
+
+@app.get("/api/auditoria")
+def audit_list(ip: str | None = None, contenedor: str | None = None, limite: int = _LIMITE_POR_DEFECTO):
+    """Peticiones al panel (agregadas) y acciones individuales, con su IP."""
+    try:
+        peticiones = _registro.consultarPeticiones(ip, contenedor, limite)
+        acciones = _registro.consultarAcciones(ip, contenedor, limite)
+    except sqlite3.Error as e:
+        raise HTTPException(500, f"No se pudo leer el registro de actividad: {e}")
+    return {"ok": True, "activo": cfg_ini.registroAuditoria,
+            "retencion_dias": cfg_ini.registroRetencionDias, "peticiones": peticiones, "acciones": acciones}
+
+
+# ── Actividad ─────────────────────────────────────────────────────────────────
+# Instancias compartidas: guardan la lectura anterior, de la que salen el uso de
+# CPU y la velocidad de red.
+_lectorProcesos = procesos.LectorProcesos(_lectorProc, _nombresContenedores.resolver,
+                                          cfg_ini.actividadMostrarArgumentos)
+_lectorTrafico = trafico.LectorTrafico(_lectorProc, lambda: dockerProveedor.obtener(),
+                                       cfg_ini.actividadMaxConexiones)
+
+
+def _leerActividad(leer: Callable[[], dict]) -> dict:
+    """Respuesta de una lectura de ``/proc``, o el motivo por el que no se puede hacer."""
+    try:
+        return {"ok": True, "activo": True, "motivo": None, **leer()}
+    except conexiones.ProcNoDisponible as e:
+        return {"ok": True, "activo": False, "motivo": str(e)}
+    except OSError as e:
+        raise HTTPException(500, f"No se pudo leer la actividad del servidor: {e}")
+
+
+@app.get("/api/actividad/procesos")
+def activity_processes():
+    """Procesos del host con su CPU, memoria y contenedor (ver procesos.py)."""
+    return _leerActividad(_lectorProcesos.leer)
+
+
+@app.get("/api/actividad/red")
+def activity_network():
+    """Conexiones abiertas, IPs más activas y velocidad de red (ver trafico.py)."""
+    return _leerActividad(_lectorTrafico.leer)
 
 
 # ── WebSockets ────────────────────────────────────────────────────────────────

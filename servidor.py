@@ -8,9 +8,9 @@ docker-compose.yml (red bridge, sin montar nada extra):
     contenedor: son las del host.
   - Temperaturas y ventiladores salen de /sys/class/hwmon, que Docker monta en
     solo lectura: también son las del host, si el hardware las publica.
-  - Red y procesos sí van por espacio de nombres: el contenedor solo vería su
-    eth0 y sus propios PID. Por eso no se ofrecen, en vez de mostrar datos que
-    parecen del servidor y no lo son.
+  - Red y procesos sí van por espacio de nombres: psutil solo vería el eth0 del
+    contenedor. Por eso no se ofrecen aquí, sino en la ventana «Actividad», que
+    los lee del host gracias a ``pid: host`` (ver procesos.py y trafico.py).
 
 El porcentaje de CPU se calcula aquí a partir de cpu_times() en lugar de usar
 psutil.cpu_percent(interval=None): desde psutil 5.9.6 ese estado se guarda por

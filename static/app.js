@@ -83,58 +83,136 @@ async function loadVersion() {
 // ejecuta docker-update.sh. La app no puede hacerlo: recrearía su propio
 // contenedor y se mataría a mitad.
 const UPDATE_RECHECK_MS = 60 * 60 * 1000;
-const UPDATE_POLL_MS = 5000;
-const upd = { installed: null, published: null, hasNew: null, mine: null, poll: null, last: null, progress: null };
+const UPDATE_POLL_MS = 2000;
+// Al arrancar la versión nueva, la primera respuesta puede esperar a GitHub.
+const UPDATE_REQUEST_TIMEOUT_MS = 20000;
+// El vigilante pasa cada 30 s: el doble y algo sin recogerla ya es raro.
+const UPDATE_SLOW_PICKUP_MS = 75 * 1000;
+const upd = {
+  installed: null, published: null, hasNew: null, mine: null, poll: null, last: null,
+  progress: null, ticker: null, notesKey: null,
+};
 
-// Pasos de docker-update.sh, en el mismo orden que sus llamadas a `progreso`.
-// El título del paso en curso lo manda el servidor (lleva la versión); estos
-// son para pintar la lista completa. Si el script cambia el total, se pinta
-// solo el paso en curso en vez de una lista que no casa.
+// El primero es la espera al vigilante; los demás son los pasos de
+// docker-update.sh, en el mismo orden que sus llamadas a `progreso`: el paso N
+// del script es el índice N de esta lista. El título del paso en curso lo manda
+// el servidor (lleva la versión); estos son para pintar la lista completa. Si
+// el script cambia el total, se pinta solo el paso en curso en vez de una lista
+// que no casa.
+// weight: parte de la barra que ocupa. estimate: segundos típicos, solo para que
+// la barra avance dentro del paso.
 const UPDATE_STEPS = [
-  'Comprobar el estado local',
-  'Descargar la versión nueva',
-  'Construir la imagen',
-  'Reiniciar con la versión nueva',
-  'Comprobar que responde',
+  { label: 'El servidor recoge la petición', weight: 8, estimate: 20 },
+  { label: 'Comprobar el estado local', weight: 3, estimate: 3 },
+  { label: 'Descargar la versión nueva', weight: 7, estimate: 10 },
+  { label: 'Construir la imagen', weight: 58, estimate: 150 },
+  { label: 'Reiniciar con la versión nueva', weight: 12, estimate: 20 },
+  { label: 'Comprobar que responde', weight: 12, estimate: 15 },
 ];
+const UPDATE_SCRIPT_STEPS = UPDATE_STEPS.length - 1;
+const UPDATE_BUILD_STEP = 3;
 // Paso en el que DockerManager deja de responder: docker compose up recrea su contenedor.
 const UPDATE_RESTART_STEP = 4;
+// Solo existe si la versión nueva no arranca, así que no está en la lista fija.
+const UPDATE_ROLLBACK_STEP = UPDATE_STEPS.length;
 
-// upd.progress: { phase, paso, total, titulo }.
+function updateRunning() {
+  return Boolean(upd.progress) && !['ok', 'fail'].includes(upd.progress.phase);
+}
+
+// upd.progress: { phase, paso, total, titulo, volviendo, restored, from, to, resumed, startedAt, endedAt, starts }.
 // phase: wait (pedida, sin recoger), run, restart (sin respuesta), ok, fail.
+// starts: cuándo se vio empezar cada paso, para sus tiempos.
 function setUpdateProgress(next) {
-  upd.progress = next ? { ...upd.progress, ...next } : null;
+  if (!next) {
+    upd.progress = null;
+  } else {
+    const now = Date.now();
+    const p = { paso: 0, total: UPDATE_SCRIPT_STEPS, titulo: '', startedAt: now, starts: {}, ...upd.progress, ...next };
+    const step = updateStepIndex(p);
+    // Un corte de red puede adelantar el paso de reinicio; manda lo que diga el servidor.
+    p.starts = Object.fromEntries(Object.entries(p.starts).filter(([n]) => Number(n) <= step));
+    p.starts[step] ??= now;
+    if (['ok', 'fail'].includes(p.phase)) p.endedAt ??= now;
+    upd.progress = p;
+  }
+  if (updateRunning()) upd.ticker ??= setInterval(paintUpdateProgress, 1000);
+  else { clearInterval(upd.ticker); upd.ticker = null; }
   paintUpdateProgress();
 }
 
+function updateStepIndex(p) {
+  return p.volviendo ? UPDATE_ROLLBACK_STEP : p.paso;
+}
+
 function progressPercent(p) {
-  if (p.phase === 'ok') return 100;
-  if (p.phase === 'wait' || !p.paso) return 3;
-  // El paso en curso cuenta como medio hecho: la barra se mueve al empezarlo.
-  return Math.round(((p.paso - 0.5) / p.total) * 100);
+  if (p.phase === 'ok' || p.phase === 'fail') return 100;
+  if (p.total !== UPDATE_SCRIPT_STEPS) return Math.round(((Math.max(p.paso, 1) - 0.5) / p.total) * 100);
+  if (p.volviendo) return 99;
+  const done = UPDATE_STEPS.slice(0, p.paso).reduce((sum, s) => sum + s.weight, 0);
+  const { weight, estimate } = UPDATE_STEPS[p.paso];
+  // Se acerca al final del paso sin llegar: solo el servidor dice cuándo ha terminado.
+  const seconds = (Date.now() - p.starts[p.paso]) / 1000;
+  return Math.round(done + weight * Math.min(0.92, 1 - Math.exp(-seconds / estimate)));
 }
 
 function progressHeadline(p) {
+  const known = p.total === UPDATE_SCRIPT_STEPS;
+  const label = known ? UPDATE_STEPS[p.paso].label : p.titulo;
+  // La espera al vigilante cuenta como un paso más en la lista.
+  const position = known ? `Paso ${p.paso + 1} de ${UPDATE_STEPS.length}` : `Paso ${p.paso} de ${p.total}`;
   if (p.phase === 'wait') return 'Petición enviada: esperando a que el servidor empiece';
-  if (p.phase === 'ok') return 'Actualización terminada';
+  if (p.phase === 'ok') return `Actualización terminada${p.to ? `: ${p.to}` : ''}`;
   if (p.phase === 'fail') {
-    return p.paso ? `Falló en el paso ${p.paso} de ${p.total} · ${UPDATE_STEPS[p.paso - 1] || p.titulo || ''}`
-      : 'La actualización falló antes de empezar';
+    if (p.volviendo) {
+      return p.restored ? `La versión nueva no arrancó: se ha vuelto a la ${p.restored}`
+        : 'La versión nueva no arrancó y no se pudo volver a la anterior';
+    }
+    return p.paso ? `Falló en: ${label}` : 'La actualización falló antes de empezar';
   }
-  if (p.phase === 'restart') return `Paso ${p.paso} de ${p.total} · Reiniciando: DockerManager no responde mientras tanto`;
-  if (!p.paso) return 'Actualizando…';
-  return `Paso ${p.paso} de ${p.total} · ${p.titulo || UPDATE_STEPS[p.paso - 1] || ''}`;
+  if (p.volviendo) return 'La versión nueva no arrancó: volviendo a la anterior';
+  if (p.phase === 'restart') return `${position} · Reiniciando: DockerManager no responde mientras tanto`;
+  return `${position} · ${p.titulo || label}`;
 }
 
-function renderUpdateSteps(p) {
-  if (!p.total || p.total !== UPDATE_STEPS.length) return '';
-  return `<ol class="upd-steps">${UPDATE_STEPS.map((label, i) => {
-    const n = i + 1;
-    let cls = '';
-    if (p.phase === 'ok' || (p.paso && n < p.paso)) cls = 'done';
-    else if (n === p.paso) cls = p.phase === 'fail' ? 'failed' : 'active';
-    return `<li class="${cls}">${esc(label)}</li>`;
-  }).join('')}</ol>`;
+function clock(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+// Tiempo de un paso, o '' si no se vio empezar o acabar.
+function stepTime(p, n) {
+  const start = p.starts[n];
+  // Retomada a mitad (recarga, otra pestaña): el primer paso visto ya iba empezado.
+  if (start === undefined || (p.resumed && n === Math.min(...Object.keys(p.starts).map(Number)))) return '';
+  if (n === updateStepIndex(p)) return clock((p.endedAt || Date.now()) - start);
+  // Si se saltó alguno, su tiempo no se puede separar del de este.
+  const end = p.starts[n + 1];
+  return end === undefined ? '' : clock(end - start);
+}
+
+function stepState(p, n) {
+  const step = updateStepIndex(p);
+  if (p.phase === 'ok') return 'done';
+  // Volver atrás significa que la comprobación de la versión nueva falló.
+  if (p.volviendo && n === UPDATE_ROLLBACK_STEP - 1) return 'failed';
+  if (n < step) return 'done';
+  if (n > step) return '';
+  if (p.phase !== 'fail') return 'active';
+  return p.volviendo && p.restored ? 'done' : 'failed';
+}
+
+function paintUpdateSteps(list, p) {
+  const labels = p.total === UPDATE_SCRIPT_STEPS ? UPDATE_STEPS.map(s => s.label) : [];
+  if (labels.length && p.volviendo) labels.push('Volver a la versión anterior');
+  // Los <li> se reutilizan: recrearlos cada segundo reiniciaría la animación.
+  if (list.children.length !== labels.length) {
+    list.innerHTML = labels.map(l => `<li><span>${esc(l)}</span><span class="upd-time"></span></li>`).join('');
+  }
+  [...list.children].forEach((li, n) => {
+    li.className = stepState(p, n);
+    li.lastElementChild.textContent = stepTime(p, n);
+  });
 }
 
 function paintUpdateProgress() {
@@ -143,24 +221,38 @@ function paintUpdateProgress() {
     const el = q(id);
     el.classList.toggle('hidden', !p);
     if (!p) { el.innerHTML = ''; return; }
+    if (!el.firstElementChild) {
+      // El desplegable es estrecho: barra y paso en curso; la lista va en el modal.
+      // Solo se anuncia el titular: el reloj cambia cada segundo.
+      el.innerHTML = `
+        <div class="upd-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+             aria-label="Progreso de la actualización"><span></span></div>
+        <div class="upd-line"><div class="upd-head" aria-live="polite"></div><div class="upd-time"></div></div>
+        ${el.classList.contains('compact') ? '' : '<ol class="upd-steps"></ol>'}`;
+    }
     const pct = progressPercent(p);
+    const bar = el.querySelector('.upd-bar');
     el.dataset.phase = p.phase;
-    // El desplegable es estrecho: barra y paso en curso; la lista va en el modal.
-    el.innerHTML = `
-      <div class="upd-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"
-           aria-label="Progreso de la actualización"><span style="width:${pct}%"></span></div>
-      <div class="upd-head">${esc(progressHeadline(p))}</div>
-      ${el.classList.contains('compact') ? '' : renderUpdateSteps(p)}`;
+    bar.setAttribute('aria-valuenow', pct);
+    bar.firstElementChild.style.width = `${pct}%`;
+    const head = el.querySelector('.upd-head'), headline = progressHeadline(p);
+    if (head.textContent !== headline) head.textContent = headline;
+    const elapsed = p.resumed ? '' : clock((p.endedAt || Date.now()) - p.startedAt);
+    el.querySelector('.upd-line .upd-time').textContent =
+      [updateRunning() ? `${pct} %` : '', elapsed].filter(Boolean).join(' · ');
+    const list = el.querySelector('.upd-steps');
+    if (list) paintUpdateSteps(list, p);
   });
 }
 
 // Traduce el estado del servidor mientras dura la actualización.
 function progressFromStatus(d) {
   const pr = d.progreso;
-  if (pr) setUpdateProgress({ phase: 'run', paso: pr.paso, total: pr.total, titulo: pr.titulo });
-  else if (!upd.progress || !['run', 'restart'].includes(upd.progress.phase)) {
+  if (pr) {
+    setUpdateProgress({ phase: 'run', paso: pr.paso, total: pr.total, titulo: pr.titulo, volviendo: Boolean(pr.volviendo) });
+  } else if (!updateRunning() || upd.progress.phase === 'wait') {
     // Sin progreso: aún sin recoger, o un docker-update.sh anterior que no lo escribe.
-    setUpdateProgress({ phase: 'wait', paso: 0, total: UPDATE_STEPS.length, titulo: '' });
+    setUpdateProgress({ phase: 'wait' });
   }
 }
 
@@ -216,7 +308,7 @@ function paintUpdate(d) {
   paintRemote(d.remota);
 
   const warning = q('vp-warning');
-  const failed = !d.enMarcha && d.ultimo && d.ultimo.estado === 'fallo';
+  const failed = !updateRunning() && !d.enMarcha && d.ultimo && d.ultimo.estado === 'fallo';
   if (!d.vigilanteVisto) {
     warning.innerHTML = 'El vigilante de actualizaciones no da señales de vida. Instálalo una vez en el servidor con ' +
       '<code>sudo ./tools/actualizador/instalar-vigilante.sh</code>; mientras tanto, actualiza por SSH con <code>./docker-update.sh</code>.';
@@ -226,30 +318,38 @@ function paintUpdate(d) {
   }
   warning.classList.toggle('hidden', d.vigilanteVisto && !failed);
 
-  const detail = q('vp-detail');
-  const hasDetail = Boolean(d.ultimo && d.ultimo.detalle);
-  detail.classList.toggle('hidden', !hasDetail);
-  if (hasDetail) q('vp-detail-text').textContent = d.ultimo.detalle;
+  // En el modal solo si falló: es para entender el fallo, no un histórico.
+  [['vp-detail', true], ['um-detail', failed]].forEach(([id, show]) => {
+    const visible = Boolean(show && d.ultimo && d.ultimo.detalle);
+    q(id).classList.toggle('hidden', !visible);
+    if (visible) q(`${id}-text`).textContent = d.ultimo.detalle;
+  });
 
+  if (d.enMarcha && !upd.poll) {
+    // Otra pestaña (o una recarga a mitad) pidió la actualización: se sigue igual.
+    upd.mine = d.solicitadaEn;
+    setUpdateProgress(null);
+    setUpdateProgress({
+      phase: 'wait', from: d.version, to: upd.hasNew ? upd.published : d.version, resumed: true,
+      paso: d.progreso ? d.progreso.paso : 0,
+    });
+    startUpdatePoll();
+  }
+  if (d.enMarcha) progressFromStatus(d);
+
+  // Con una actualización en curso (o recién acabada) el botón abre la ventana del progreso.
   const btn = q('vp-update-btn');
-  btn.textContent = upd.hasNew && upd.published ? `Actualizar a la ${upd.published}` : 'Actualizar ahora';
-  btn.disabled = Boolean(d.enMarcha) || !d.vigilanteVisto;
-  q('vp-check-btn').disabled = Boolean(d.enMarcha);
+  btn.textContent = updateRunning() ? 'Ver cómo va'
+    : upd.progress && upd.progress.phase === 'ok' ? 'Ver el resultado'
+    : upd.hasNew && upd.published ? `Actualizar a la ${upd.published}` : 'Actualizar ahora';
+  btn.disabled = !upd.progress && !d.vigilanteVisto;
+  q('vp-check-btn').disabled = updateRunning();
 
   const marker = q('app-version-btn');
   marker.classList.toggle('has-update', upd.hasNew === true);
   marker.title = upd.hasNew === true ? `Hay una versión nueva: la ${upd.published}` : 'Versión de DockerManager';
 
   if (!q('update-modal').classList.contains('hidden')) paintUpdateModal(d);
-
-  if (d.enMarcha) progressFromStatus(d);
-
-  if (d.enMarcha && !upd.poll) {
-    // Otra pestaña (o una recarga a mitad) pidió la actualización: se sigue igual.
-    upd.mine = d.solicitadaEn;
-    updateMsg('Actualizando… DockerManager se reiniciará');
-    startUpdatePoll();
-  }
 }
 
 async function fetchUpdate(force = false) {
@@ -262,24 +362,30 @@ async function refreshUpdate() {
   try { paintUpdate(await fetchUpdate()); } catch (_) {}
 }
 
+// El resultado se enseña en el modal: qué hay publicado, qué trae y el botón de actualizar.
 async function checkUpdate() {
+  if (updateRunning()) { requestUpdate(); return; }
+  setUpdateProgress(null);
+  closeVersionPopover();
+  if (upd.last) paintUpdateModal(upd.last);
+  showModal('update-modal');
   q('vp-check-btn').disabled = true;
   q('um-check-btn').disabled = true;
-  updateMsg('Comprobando…');
+  q('um-update-btn').disabled = true;
+  updateMsg('Comprobando la versión publicada en GitHub…');
   try {
     const d = await fetchUpdate(true);
     paintUpdate(d);
     const r = d.remota || {};
-    if (!r.activo) updateMsg('La comprobación de versión está desactivada en config.ini');
-    else if (r.error && !r.publicada) updateMsg(r.error, 'error');
-    else if (r.hayNueva) updateMsg(`Hay una versión nueva: la ${r.publicada}`, 'ok');
-    else if (r.hayNueva === false) updateMsg('Estás en la última versión publicada', 'ok');
-    else updateMsg('No se pudo comparar con la versión publicada');
+    // Lo demás lo dice el estado del modal. Con error y versión a la vez, la
+    // versión es la de la última comprobación que sí funcionó.
+    updateMsg(r.error && r.publicada ? `No se pudo comprobar ahora: ${r.error}` : '', 'error');
   } catch (err) {
+    if (upd.last) paintUpdate(upd.last);
     updateMsg(`Error: ${err.message}`, 'error');
   } finally {
-    q('vp-check-btn').disabled = Boolean(upd.poll);
-    q('um-check-btn').disabled = Boolean(upd.poll);
+    q('vp-check-btn').disabled = updateRunning();
+    q('um-check-btn').disabled = updateRunning();
   }
 }
 
@@ -324,16 +430,57 @@ function renderReleaseNotes(r) {
       : 'El CHANGELOG publicado no tiene notas para esta versión.';
     return `<div class="um-notes-title">${title}</div><div class="um-notes-empty">${why}</div>`;
   }
-  return `<div class="um-notes-title">${title}</div>` + notes.map(n => `
-    <div class="um-release">
-      <div class="um-release-head"><strong>${esc(n.version)}</strong>${n.fecha ? `<span>${esc(n.fecha)}</span>` : ''}</div>
+  // La más nueva abierta; las intermedias, a un clic.
+  return `<div class="um-notes-title">${title}</div>` + notes.map((n, i) => `
+    <details class="um-release" ${i === 0 ? 'open' : ''}>
+      <summary class="um-release-head"><strong>${esc(n.version)}</strong>${n.fecha ? `<span>${esc(n.fecha)}</span>` : ''}</summary>
       ${n.grupos.map(g => `
         ${g.titulo ? `<div class="um-group">${esc(g.titulo)}</div>` : ''}
         <ul>${g.elementos.map(e => `<li>${inlineMd(e)}</li>`).join('')}</ul>`).join('')}
-    </div>`).join('');
+    </details>`).join('');
+}
+
+// Solo si cambian: se repinta cada 2 s durante la actualización y reescribirlas
+// cerraría lo que se esté leyendo.
+function paintReleaseNotes(r) {
+  const key = JSON.stringify([upd.installed, r.novedades, r.errorNovedades]);
+  if (key === upd.notesKey) return;
+  upd.notesKey = key;
+  q('um-notes').innerHTML = renderReleaseNotes(r);
+}
+
+// Con una actualización en curso o recién acabada: versiones de partida y
+// destino, y los botones que tocan en cada momento.
+function paintUpdateModalProgress(d) {
+  const p = upd.progress;
+  q('um-installed').textContent = p.from || '—';
+  q('um-published').textContent = p.to || '?';
+  q('um-checked').textContent = '';
+  q('um-tag').classList.add('hidden');
+  q('um-status-text').textContent = p.phase === 'ok' ? 'Instalada. Recarga la página para usar la versión nueva.'
+    : p.phase === 'fail' ? `Está en marcha la ${d.version}.`
+    : 'Instalando en el servidor…';
+  q('um-explain').textContent = updateRunning()
+    ? 'Puedes cerrar esta ventana: la actualización sigue en el servidor y el botón de la versión la vuelve a abrir.' : '';
+  if (upd.hasNew === true) paintReleaseNotes(d.remota);
+  q('um-notes').classList.toggle('hidden', !q('um-notes').innerHTML);
+  // El fallo ya lo cuentan el titular y el detalle.
+  q('um-warning').classList.add('hidden');
+
+  const failed = p.phase === 'fail';
+  q('um-reload-btn').classList.toggle('hidden', p.phase !== 'ok');
+  q('um-check-btn').classList.toggle('hidden', !failed);
+  q('um-update-btn').classList.toggle('hidden', !failed);
+  q('um-check-btn').disabled = false;
+  q('um-update-btn').textContent = 'Reintentar';
+  q('um-update-btn').disabled = !d.vigilanteVisto;
 }
 
 function paintUpdateModal(d) {
+  if (upd.progress) { paintUpdateModalProgress(d); return; }
+  q('um-reload-btn').classList.add('hidden');
+  q('um-check-btn').classList.remove('hidden');
+  q('um-update-btn').classList.remove('hidden');
   const r = d.remota || {};
   const tag = q('um-tag');
   q('um-installed').textContent = d.version || '—';
@@ -353,7 +500,7 @@ function paintUpdateModal(d) {
 
   const notesEl = q('um-notes');
   notesEl.classList.toggle('hidden', upd.hasNew !== true);
-  if (upd.hasNew === true) notesEl.innerHTML = renderReleaseNotes(r);
+  if (upd.hasNew === true) paintReleaseNotes(r);
 
   const restart = 'DockerManager se reiniciará: estará un par de ' +
     'minutos sin responder. Si la versión nueva no arranca, el servidor vuelve solo a la anterior.';
@@ -369,80 +516,102 @@ function paintUpdateModal(d) {
   const btn = q('um-update-btn');
   btn.textContent = upd.hasNew && r.publicada ? `Actualizar a la ${r.publicada}`
     : upd.hasNew === false ? 'Reinstalar igualmente' : 'Actualizar ahora';
-  btn.disabled = Boolean(d.enMarcha) || !d.vigilanteVisto;
-  q('um-check-btn').disabled = Boolean(d.enMarcha) || Boolean(upd.poll);
+  btn.disabled = !d.vigilanteVisto;
+  q('um-check-btn').disabled = false;
 }
 
 async function confirmUpdate() {
   q('um-update-btn').disabled = true;
   q('vp-update-btn').disabled = true;
+  updateMsg('');
   try {
     const res = await fetch('/api/actualizacion', { method: 'POST' });
     if (!res.ok) throw new Error(await apiError(res));
     const d = await res.json();
-    // Lo que quedase de una actualización anterior (un fallo) no se mezcla con esta.
-    if (d.aceptada) setUpdateProgress(null);
-    paintUpdate(d);
-    if (!d.aceptada) { updateMsg('Ya hay una actualización en marcha'); return; }
-    upd.mine = d.solicitadaEn;
-    updateMsg('Petición enviada. Esperando al vigilante del servidor…');
-    startUpdatePoll();
+    if (d.aceptada) {
+      // Lo que quedase de una actualización anterior (un fallo) no se mezcla con esta.
+      setUpdateProgress(null);
+      upd.mine = d.solicitadaEn;
+      setUpdateProgress({ phase: 'wait', from: d.version, to: upd.hasNew ? upd.published : d.version });
+      startUpdatePoll();
+    }
+    // La respuesta del POST no trae la versión publicada: se conserva la que ya se sabe.
+    paintUpdate({ ...d, remota: upd.last && upd.last.remota });
+    if (!d.aceptada) updateMsg('Ya había una actualización en marcha');
   } catch (err) {
+    await refreshUpdate();
     updateMsg(`Error: ${err.message}`, 'error');
-    refreshUpdate();
   }
 }
 
 function stopUpdatePoll() {
-  clearInterval(upd.poll);
   upd.poll = null;
 }
 
+// Cada consulta espera a la anterior: mientras la app reinicia pueden tardar
+// más que el intervalo y se amontonarían.
 function startUpdatePoll() {
-  stopUpdatePoll();
-  const before = upd.installed;
-  upd.poll = setInterval(async () => {
-    let d;
-    try {
-      const res = await fetch('/api/actualizacion');
-      if (res.status === 401) { location.reload(); return; }
-      d = await res.json();
-    } catch (_) {
-      // Mientras se recrea el contenedor no responde nadie: es la señal de que va en serio.
-      // Ocurre en el paso de reinicio aunque no se llegara a ver su progreso.
-      const p = upd.progress || {};
-      setUpdateProgress({ phase: 'restart', total: p.total || UPDATE_STEPS.length,
-        paso: Math.max(p.paso || 0, UPDATE_RESTART_STEP), titulo: '' });
-      updateMsg('Reiniciando… esperando a que vuelva');
-      return;
-    }
+  const token = upd.poll = {};
+  const tick = async () => {
+    if (upd.poll !== token) return;
+    await pollUpdate();
+    if (upd.poll === token) setTimeout(tick, UPDATE_POLL_MS);
+  };
+  setTimeout(tick, UPDATE_POLL_MS);
+}
 
-    const mine = d.ultimo && d.ultimo.solicitadaEn === upd.mine;
-    if (d.version && before && d.version !== before) {
-      stopUpdatePoll();
-      setUpdateProgress({ phase: 'ok' });
-      updateMsg(`Actualizado a la ${d.version}. Recargando…`, 'ok');
-      setTimeout(() => location.reload(), 2000);
-    } else if (mine && d.ultimo.estado === 'ok') {
-      stopUpdatePoll();
-      setUpdateProgress({ phase: 'ok' });
-      updateMsg('Actualización terminada. Recargando…', 'ok');
-      setTimeout(() => location.reload(), 2000);
-    } else if (mine && d.ultimo.estado === 'fallo') {
-      stopUpdatePoll();
-      if (upd.progress) setUpdateProgress({ phase: 'fail' });
-      paintUpdate(d);
-      updateMsg('La actualización falló; sigue la versión anterior', 'error');
-    } else if (!d.enMarcha) {
-      stopUpdatePoll();
-      setUpdateProgress(null);
-      paintUpdate(d);
-      updateMsg('Nadie recogió la petición a tiempo. ¿Está en marcha el vigilante?', 'error');
-    } else {
-      paintUpdate(d);
-      updateMsg('Actualizando… DockerManager se reiniciará');
+async function pollUpdate() {
+  let d;
+  try {
+    const res = await fetch('/api/actualizacion', { signal: AbortSignal.timeout(UPDATE_REQUEST_TIMEOUT_MS) });
+    if (res.status === 401) { location.reload(); return; }
+    // Con la app parada, Caddy sigue en pie y contesta 502.
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    d = await res.json();
+  } catch (_) {
+    // Mientras se recrea el contenedor no responde nadie: es la señal de que va en serio.
+    // Ocurre en el paso de reinicio aunque no se llegara a ver su progreso. Antes de
+    // construir no toca reiniciar: es un corte de red y no se adelanta el paso.
+    const { paso } = upd.progress;
+    if (paso >= UPDATE_BUILD_STEP) {
+      setUpdateProgress({ phase: 'restart', paso: Math.max(paso, UPDATE_RESTART_STEP), titulo: '' });
     }
-  }, UPDATE_POLL_MS);
+    return;
+  }
+
+  const { from } = upd.progress;
+  const mine = d.ultimo && d.ultimo.solicitadaEn === upd.mine;
+  if (mine && d.ultimo.estado === 'ok') {
+    finishUpdate(d, { phase: 'ok', to: d.version });
+  } else if (mine && d.ultimo.estado === 'fallo') {
+    const pr = d.ultimo.progreso;
+    finishUpdate(d, {
+      phase: 'fail',
+      // Retomada a mitad no se sabe de qué versión se partía; si contesta, es la recuperada.
+      restored: d.version === from || upd.progress.resumed ? d.version : null,
+      ...(pr && { paso: pr.paso, total: pr.total, titulo: pr.titulo, volviendo: Boolean(pr.volviendo) }),
+    });
+  } else if (d.enMarcha) {
+    paintUpdate(d);
+    const p = upd.progress;
+    updateMsg(p.phase === 'wait' && Date.now() - p.startedAt > UPDATE_SLOW_PICKUP_MS
+      ? 'El vigilante aún no ha recogido la petición. Compruébalo en el servidor: systemctl status dockermanager-actualizador.timer' : '');
+  } else if (from && d.version !== from) {
+    // El vigilante no llegó a escribir el resultado, pero la versión nueva está en marcha.
+    finishUpdate(d, { phase: 'ok', to: d.version });
+  } else {
+    stopUpdatePoll();
+    setUpdateProgress(null);
+    paintUpdate(d);
+    updateMsg('El servidor no ha dado el resultado a tiempo. ¿Está en marcha el vigilante?', 'error');
+  }
+}
+
+function finishUpdate(d, result) {
+  stopUpdatePoll();
+  setUpdateProgress(result);
+  updateMsg('');
+  paintUpdate(d);
 }
 
 // ── Auth ───────────────────────────────────────────────────────────────────
@@ -586,10 +755,15 @@ const ST_ICONS = {
   server: '<rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><path d="M6 7h.01M6 17h.01"/>',
   temp: '<path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/>',
   trash: '<path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/>',
+  shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>',
+  key: '<circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 9.3-9.3M17 6l3 3M14 9l2 2"/>',
+  pulse: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
+  plug: '<path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0V8zM12 18v4"/>',
 };
 
 const SETTINGS_SECTIONS = {
   cuenta: { title: 'Cuenta y seguridad', render: settingsAccount },
+  https: { title: 'HTTPS', render: settingsHttps, load: loadHttps },
   avisos: { title: 'Avisos', render: settingsAlerts },
   actualizaciones: { title: 'Actualizaciones', render: settingsUpdates },
   servidor: { title: 'Servidor y limpieza', render: settingsServer },
@@ -647,6 +821,9 @@ function showSettingsSection(key) {
   });
   q('st-heading').textContent = SETTINGS_SECTIONS[key].title;
   renderSettings();
+  // Las secciones con datos propios (HTTPS) los piden al entrar: consultar a
+  // Caddy en cada apertura de Ajustes retrasaría las demás.
+  SETTINGS_SECTIONS[key].load?.();
 }
 
 function renderSettings() {
@@ -715,6 +892,225 @@ function settingsAccount(d) {
       ]),
     }),
   ];
+}
+
+// ── Ajustes: HTTPS ─────────────────────────────────────────────────────────
+// El TLS lo termina el Caddy propio (tls.py); aquí solo se piden las acciones.
+// El puerto HTTP sigue siempre en claro: es el acceso de rescate.
+const httpsState = { data: null, error: null, busy: false, check: null, diag: null };
+
+async function loadHttps() {
+  try {
+    const res = await fetch('/api/ajustes/https');
+    if (!res.ok) throw new Error(await apiError(res));
+    httpsState.data = await res.json();
+    httpsState.error = null;
+  } catch (err) {
+    httpsState.error = err.message;
+  }
+  if (settingsState.section === 'https') renderSettings();
+}
+
+function settingsHttps() {
+  if (httpsState.error) return [`<div class="st-help err">No se pudo leer el estado del HTTPS: ${esc(httpsState.error)}</div>`];
+  const h = httpsState.data;
+  if (!h) return ['<p class="st-loading">Consultando el proxy…</p>'];
+  return [httpsStatusCard(h), ...(h.gestionado && !h.bloqueadoPorEnv ? [httpsStepsCard(h)] : []),
+    httpsDiagCard(h), httpsPortsCard(h)];
+}
+
+function httpsStatusCard(h) {
+  let level = '', label = 'Desactivado.', text = 'La contraseña y la sesión viajan en claro por la red.';
+  if (h.activado) { level = 'ok'; label = 'Activo.'; text = `Cifrado en <code>${esc(h.origenPrueba)}</code>.`; }
+  else if (h.hayCertificado) { level = 'warn'; label = 'Certificado emitido, sin activar.'; text = 'Instala la CA y comprueba cada aparato antes de activar.'; }
+
+  const alerts = [];
+  if (!h.gestionado) {
+    alerts.push('DockerManager no se ha levantado con Docker, así que no tiene Caddy delante y el HTTPS no se gestiona desde aquí. Levántalo con <code>./docker-up.sh</code>, o pon delante tu propio proxy con TLS y añádelo a <code>[security] trusted_proxies</code>.');
+  } else if (!h.proxyDisponible) {
+    alerts.push('El proxy Caddy no responde. En el servidor: <code>docker compose ps</code> y <code>docker compose logs caddy</code>. La app sigue funcionando, pero no se puede cambiar el HTTPS.');
+  }
+  if (h.bloqueadoPorEnv) {
+    alerts.push('<code>HTTPS_ENABLED=false</code> en <code>.env</code> fuerza el servidor a HTTP. Quítalo y ejecuta <code>./docker-up.sh</code> para volver a gestionar el HTTPS.');
+  }
+  if (h.nombres.length && h.cubreHostActual === false) {
+    alerts.push(`El certificado no cubre <b>${esc(h.hostActual)}</b>, la dirección por la que has entrado: el navegador avisará por ella aunque la CA esté instalada. Reemítelo desde aquí (misma CA, no hay que reinstalar nada).`);
+  }
+  if (h.puertosPendientes) {
+    alerts.push(`Hay puertos elegidos (HTTP ${esc(h.puertoHttpPedido)}, HTTPS ${esc(h.puertoHttpsPedido)}) que Docker todavía no publica. Ejecuta <code>./docker-up.sh</code> en el servidor.`);
+  }
+
+  return stCard({
+    icon: 'shield', title: 'Estado',
+    desc: `El cifrado lo pone el Caddy propio de DockerManager con su autoridad certificadora interna: se instala una vez en cada aparato y Caddy renueva el certificado solo. El puerto HTTP (${esc(h.puertoHttp)}) sigue siempre en claro, como acceso de rescate.`,
+    source: 'data/tls/estado.json',
+    body: `
+      <div class="st-status"><span class="st-dot ${level}"></span><span><b>${label}</b> ${text}</span></div>
+      ${alerts.map(a => `<div class="st-help err">${a}</div>`).join('')}
+      ${stList([
+        stRow('Conexión actual', null, h.httpsEnUso ? stPill('Cifrada (https)', 'ok') : stPill('Sin cifrar (http)', 'warn')),
+        stRow('Puertos publicados', null, stValue(`HTTP ${h.puertoHttp} · HTTPS ${h.puertoHttps}`)),
+        ...(h.nombres.length ? [stRow('Direcciones que cubre', 'Más localhost, que va siempre.', stValue(h.nombres.join(', ')))] : []),
+        ...(h.huellaCa ? [stRow('Huella de la CA (SHA-256)', 'Compárala con la que enseña el aparato al instalarla.',
+          `<code class="st-fingerprint">${esc(h.huellaCa)}</code>`)] : []),
+      ])}`,
+  });
+}
+
+function httpsStepsCard(h) {
+  const busy = httpsState.busy || !h.proxyDisponible ? 'disabled' : '';
+  const caUrl = `${location.protocol}//${location.host}/ca.crt`;
+  const check = httpsState.check;
+  const checkLine = !check ? ''
+    : check.state === 'running' ? '<div class="st-help">Comprobando la conexión cifrada…</div>'
+    : `<div class="st-help ${check.ok ? 'ok' : 'err'}">${esc(check.text)}
+        ${check.ok ? '' : ` <a href="${esc(h.origenPrueba)}/" target="_blank" rel="noopener noreferrer">Abre la dirección en una pestaña</a> para ver qué dice el navegador. Si no carga, revisa el firewall: <code>sudo ufw allow ${esc(h.puertoHttps)}/tcp</code>.`}</div>`;
+
+  const issueSub = h.activado
+    ? 'Con el HTTPS activo se reemite al momento con la misma CA: úsalo si cambia la IP del servidor.'
+    : `Cubre las direcciones de este servidor, incluida la que estás usando ahora. No enciende nada: el puerto ${esc(h.puertoHttps)} sirve solo una página de prueba hasta que actives el HTTPS.`;
+  const installSub = h.caDisponible
+    ? `Es la parte <b>pública</b> de la autoridad. Desde el móvil abre <code>${esc(caUrl)}</code> (sin iniciar sesión).
+      <details class="st-details"><summary>Cómo instalarla en cada sistema</summary>
+        <p><b>Windows:</b> doble clic &rarr; Instalar certificado &rarr; <b>Equipo local</b> &rarr; «Entidades de certificación raíz de confianza». Firefox usa su propio almacén: Ajustes &rarr; Privacidad y seguridad &rarr; Certificados &rarr; Importar.</p>
+        <p><b>Android:</b> Ajustes &rarr; Seguridad &rarr; Cifrado y credenciales &rarr; Instalar un certificado &rarr; Certificado de CA. El aviso de «red supervisada» es el normal con una CA propia.</p>
+        <p><b>iPhone y iPad:</b> ábrelo en Safari, acepta el perfil y ve a Ajustes &rarr; Perfil descargado &rarr; Instalar. Después, el paso que casi todos se saltan: Ajustes &rarr; General &rarr; Información &rarr; Ajustes de confianza de certificados, y activa «Caddy Local Authority».</p>
+        <p><b>macOS:</b> doble clic &rarr; Acceso a Llaveros &rarr; el certificado &rarr; Obtener información &rarr; Confianza &rarr; Confiar siempre.</p>
+        <p><b>Debian/Ubuntu:</b> <code>sudo cp ${esc(h.nombreCa)} /usr/local/share/ca-certificates/ &amp;&amp; sudo update-ca-certificates</code></p>
+      </details>`
+    : 'Aparece al emitir el certificado.';
+  const toggle = h.activado
+    ? stStep(4, true, 'HTTPS activo', `La CA se conserva en el volumen de Caddy: al reactivarlo no hay que reinstalarla.`,
+        `<button type="button" class="st-btn-danger" onclick="httpsAction('desactivar')" ${busy}>Desactivar</button>`)
+    : stStep(4, false, 'Activar el HTTPS', `Se aplica al momento, sin reiniciar nada. Después entra por <code>${esc(h.origenPrueba)}</code>.`,
+        `<button type="button" class="btn-accent" onclick="httpsAction('activar')" ${busy || (h.hayCertificado ? '' : 'disabled')}>Activar</button>`);
+
+  return stCard({
+    icon: 'key', title: h.activado ? 'Certificado' : 'Activar HTTPS',
+    desc: 'Emitir y encender van por separado: así se comprueba cada aparato antes de que dependa del certificado.',
+    body: `${stList([
+      stStep(1, h.hayCertificado, h.activado ? 'Reemitir el certificado' : 'Emitir el certificado', issueSub,
+        `<button type="button" onclick="httpsAction('emitir')" ${busy}>${h.hayCertificado ? 'Reemitir' : 'Emitir'}</button>`),
+      stStep(2, false, 'Instalar la CA en cada aparato', installSub,
+        h.caDisponible ? `<a class="st-btn-link" href="/ca.crt">Descargar CA</a>` : ''),
+      stStep(3, check?.ok === true, 'Comprobar este aparato',
+        `Solo el propio aparato sabe si se fía del certificado: abre una conexión cifrada a <code>${esc(h.origenPrueba)}</code> desde este navegador.`,
+        `<button type="button" onclick="httpsCheckDevice()" ${busy || (h.hayCertificado ? '' : 'disabled')}>Comprobar</button>`),
+      toggle,
+    ])}${checkLine}`,
+  });
+}
+
+const DIAG_LEVEL = { ok: 'ok', aviso: 'warn', error: 'err', omitido: '' };
+
+function httpsDiagCard() {
+  const d = httpsState.diag;
+  let body = '';
+  if (d === 'running') body = '<p class="st-loading">Comprobando…</p>';
+  else if (d && d.error) body = `<div class="st-help err">${esc(d.error)}</div>`;
+  else if (d) {
+    body = `<div class="st-status"><span class="st-dot ${d.ok ? 'ok' : 'err'}"></span><span><b>${d.ok ? 'Todo correcto.' : 'Hay algo que corregir:'}</b> ${d.ok ? '' : 'el primer paso en rojo dice qué.'}</span></div>
+      ${stList(d.pasos.map(p => stRow(esc(p.titulo), esc(p.detalle), stPill(esc(p.estado), DIAG_LEVEL[p.estado] || ''))))}
+      ${d.nombres.length ? stList(d.nombres.map(n => stRow(`<code>${esc(n.nombre)}</code>`,
+        n.ok ? `Renueva en ${esc(n.horas)} h (${esc(n.caduca)} UTC)` : esc(n.error), stPill(n.ok ? 'ok' : 'error', n.ok ? 'ok' : 'err')))) : ''}`;
+  }
+  return stCard({
+    icon: 'pulse', title: 'Diagnóstico',
+    desc: 'Desde el servidor, paso a paso: que Caddy responde, que la CA existe, que el certificado valida nombre a nombre con un handshake real y que el puerto HTTPS lleva a esta aplicación.',
+    body: `${body}<div class="st-actions"><button type="button" onclick="httpsDiagnose()" ${d === 'running' ? 'disabled' : ''}>Ejecutar diagnóstico</button></div>`,
+  });
+}
+
+function httpsPortsCard(h) {
+  const input = (id, value, label) => `<input id="${id}" class="form-input st-num" type="number" min="1024" max="65535" step="1" value="${esc(value)}" aria-label="${label}">`;
+  return stCard({
+    icon: 'plug', title: 'Puertos',
+    desc: 'Docker solo abre puertos al crear los contenedores: se aplican al ejecutar <code>./docker-up.sh</code> en el servidor. Con el HTTPS activo su puerto no se cambia, porque los aparatos ya apuntan a él.',
+    source: h.puertosPendientes ? 'Pendiente de docker-up.sh' : 'config.ini › [server]',
+    body: `${stList([
+      stRow('Puerto HTTP', 'Siempre en claro.', input('st-https-phttp', h.puertoHttpPedido, 'Puerto HTTP')),
+      stRow('Puerto HTTPS', null, input('st-https-phttps', h.puertoHttpsPedido, 'Puerto HTTPS')),
+    ])}
+    <div class="st-actions"><button type="button" class="btn-accent" onclick="httpsSavePorts()" ${h.gestionado ? '' : 'disabled'}>Guardar puertos</button></div>`,
+  });
+}
+
+async function httpsRequest(url, options, what) {
+  httpsState.busy = true;
+  renderSettings();
+  try {
+    const res = await fetch(url, options);
+    if (!res.ok) throw new Error(await apiError(res));
+    return await res.json();
+  } catch (err) {
+    toast(`HTTPS: ${err.message}`, 'error');
+    return null;
+  } finally {
+    httpsState.busy = false;
+    await loadHttps();
+  }
+}
+
+const HTTPS_CONFIRM = {
+  desactivar: '¿Desactivar el HTTPS? El puerto HTTPS dejará de servir la aplicación. La CA se conserva.',
+};
+
+async function httpsAction(action) {
+  if (HTTPS_CONFIRM[action] && !confirm(HTTPS_CONFIRM[action])) return;
+  const r = await httpsRequest(`/api/ajustes/https/${action}`, { method: 'POST' });
+  if (!r) return;
+  if (action === 'emitir') {
+    toast(r.activo ? 'Certificado reemitido con la misma CA: no hay que reinstalar nada'
+      : 'Certificado emitido. Instala la CA y comprueba cada aparato antes de activar', 'success');
+    httpsState.check = null;
+  } else if (action === 'activar') {
+    toast(`HTTPS activo en ${r.origen}. El puerto HTTP sigue en claro como acceso de rescate`, 'success');
+  } else {
+    toast('HTTPS desactivado. La CA se conserva', 'success');
+  }
+}
+
+async function httpsCheckDevice() {
+  const r = await httpsRequest('/api/ajustes/https/comprobar', { method: 'POST' });
+  if (!r) return;
+  httpsState.check = { state: 'running' };
+  renderSettings();
+  // Sin tope, un puerto filtrado por un firewall dejaría el «comprobando» para
+  // siempre. no-cors: basta con saber si el handshake TLS se completa.
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    await fetch(r.url, { mode: 'no-cors', cache: 'no-store', signal: ctrl.signal });
+    httpsState.check = { ok: true, text: 'Este aparato se fía del certificado: la conexión cifrada se ha completado sin avisos.' };
+  } catch (_) {
+    httpsState.check = { ok: false, text: 'Este aparato todavía no se fía del certificado, o el puerto HTTPS no llega. Instala la CA y vuelve a comprobar.' };
+  } finally {
+    clearTimeout(timer);
+  }
+  renderSettings();
+}
+
+async function httpsDiagnose() {
+  httpsState.diag = 'running';
+  renderSettings();
+  try {
+    const res = await fetch('/api/ajustes/https/diagnostico');
+    if (!res.ok) throw new Error(await apiError(res));
+    httpsState.diag = await res.json();
+  } catch (err) {
+    httpsState.diag = { error: err.message };
+  }
+  renderSettings();
+}
+
+async function httpsSavePorts() {
+  const body = { puertoHttp: Number(q('st-https-phttp').value), puertoHttps: Number(q('st-https-phttps').value) };
+  const r = await httpsRequest('/api/ajustes/https/puertos', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  if (!r) return;
+  toast(r.pendientes ? `Puertos guardados (HTTP ${r.puertoHttp}, HTTPS ${r.puertoHttps}). Se aplican al ejecutar ./docker-up.sh`
+    : 'Puertos guardados: son los que ya están publicados', r.pendientes ? 'info' : 'success');
 }
 
 function settingsAlerts(d) {
@@ -1173,6 +1569,8 @@ function groupByOwner(items, fallbackKey) {
 
 function plural(n, one, many) { return `${n} ${n === 1 ? one : many}`; }
 
+const PROTECTED_BLOCKED_OPS = new Set(['stop', 'pause', 'remove']);
+
 function containerRow(c) {
   const isRunning = c.status === 'running';
   const isPaused = c.status === 'paused';
@@ -1196,8 +1594,12 @@ function containerRow(c) {
   // Cada acción va en una ranura fija de la rejilla → columnas alineadas entre filas
   const icon = (slot, cls, glyph, title, onclick) =>
     `<button class="icon-btn ${cls}" style="grid-column:${slot}" title="${title}" aria-label="${title}" onclick="${onclick}">${glyph}</button>`;
+  // Protegido ([docker] contenedores_protegidos, el Caddy propio): es la
+  // entrada a esta web, así que no se ofrece nada que la deje sin acceso. El
+  // servidor también lo rechaza; esto solo evita ofrecer el botón.
   const op = (slot, cls, glyph, name, title) =>
-    icon(slot, cls, glyph, title, `action('${c.id}','${name}')`);
+    c.protegido && PROTECTED_BLOCKED_OPS.has(name) ? ''
+      : icon(slot, cls, glyph, title, `action('${c.id}','${name}')`);
 
   const logBtn   = icon(5, 'btn-accent', '&#x1F4CB;', 'Logs',      `openLogs('${c.id}','${esc(c.name)}')`);
   const statsBtn = icon(6, 'btn-accent', '&#x1F4CA;', 'Stats',     `openStats('${c.id}','${esc(c.name)}')`);
@@ -1219,13 +1621,15 @@ function containerRow(c) {
     acts = [op(1, 'btn-green', '&#x25B6;', 'start', 'Iniciar'), logBtn, inspBtn, rmBtn];
   }
   // El separador final solo si hay algo detrás de él
-  acts = acts.join('') + sep(4) + (acts.includes(rmBtn) ? sep(10) : '');
+  acts = acts.join('') + sep(4) + (rmBtn && acts.includes(rmBtn) ? sep(10) : '');
 
   const statsCell = isRunning
     ? `<span class="mini-stats" id="mstat-${c.id}">—</span>`
     : `<span class="dim">—</span>`;
-  const service = c.service && c.service !== c.name
-    ? `<span class="svc-tag" title="Servicio compose">${esc(c.service)}</span>` : '';
+  const service = (c.service && c.service !== c.name
+    ? `<span class="svc-tag" title="Servicio compose">${esc(c.service)}</span>` : '')
+    + (c.protegido
+      ? '<span class="svc-tag" title="Es la entrada a esta web: no se puede detener, pausar ni eliminar desde aquí">&#x1F512; protegido</span>' : '');
 
   return `<tr data-name="${esc((c.name + ' ' + (c.project || '') + ' ' + c.image).toLowerCase())}" data-state="${isRunning ? 'running' : 'stopped'}" data-group="${esc(containerGroup(c))}">
     <td title="${esc(c.name)}"><span class="mono cell-name">${esc(c.name)}</span>${service}</td>
@@ -1283,7 +1687,8 @@ async function groupAction(key, op) {
   const verb = { start: 'iniciar', stop: 'detener', restart: 'reiniciar' }[op];
   const title = groupTitleOf(key);
   const targets = data.containers.filter(c => groupKeyOf(c) === key &&
-    (op === 'start' ? c.status !== 'running' : c.status === 'running'));
+    (op === 'start' ? c.status !== 'running' : c.status === 'running') &&
+    !(op === 'stop' && c.protegido));  // el proxy de esta web se queda en marcha
   if (!targets.length) { toast(`${title}: nada que ${verb}`, 'info'); return; }
   if (op !== 'start' && !confirm(`¿${verb[0].toUpperCase() + verb.slice(1)} ${plural(targets.length, 'contenedor', 'contenedores')} de "${title}"?`)) return;
   toast(`${title}: ${verb}…`, 'info');
@@ -1615,11 +2020,12 @@ async function openInspect(id, name) {
     const d = await inspRes.json();
     const allNets = await netsRes.json();
 
+    const isProtected = data.containers.some(c => c.id === id && c.protegido);
     const nets = Object.entries(d.networks).map(([n, cfg]) =>
       `<div class="kv">
         <span class="kv-k">${esc(n)}</span>
         <span class="kv-v">IP: ${esc(cfg.ip || '—')} &nbsp;GW: ${esc(cfg.gateway || '—')} &nbsp;MAC: ${esc(cfg.mac || '—')}
-          &nbsp;<button class="btn-xs btn-red" onclick="netDisconnect('${id}','${esc(n)}')">Desconectar</button>
+          ${isProtected ? '' : `&nbsp;<button class="btn-xs btn-red" onclick="netDisconnect('${id}','${esc(n)}')">Desconectar</button>`}
         </span>
       </div>`
     ).join('') || '<span class="dim">Sin redes</span>';
@@ -2216,6 +2622,436 @@ async function runCleanup() {
   }
 }
 
+// ── Conexiones ─────────────────────────────────────────────────────────────
+// Quién se conecta a cada contenedor (muestreo de sockets, /api/conexiones) y
+// quién usa el panel (/api/auditoria). Se filtra en el navegador: los datos
+// ya vienen acotados por el servidor.
+let connData = null;
+let connTab = 'contenedor';
+
+async function openConnections() {
+  showModal('conn-modal');
+  setConnTab(connTab);
+  await loadConnections();
+}
+
+async function loadConnections() {
+  q('conn-list').innerHTML = '<span class="dim">Cargando...</span>';
+  try {
+    const [rc, ra] = await Promise.all([fetch('/api/conexiones'), fetch('/api/auditoria')]);
+    if (!rc.ok) throw new Error(await apiError(rc));
+    if (!ra.ok) throw new Error(await apiError(ra));
+    connData = { conexiones: await rc.json(), auditoria: await ra.json() };
+    renderConnections();
+  } catch (err) {
+    connData = null;
+    q('conn-list').innerHTML = `<span style="color:var(--red)">Error: ${esc(err.message)}</span>`;
+  }
+}
+
+function setConnTab(tab) {
+  connTab = tab;
+  document.querySelectorAll('#conn-modal .conn-tab').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === tab);
+    b.setAttribute('aria-selected', b.dataset.tab === tab);
+  });
+  q('conn-dir-wrap').classList.toggle('hidden', tab === 'panel');
+  renderConnections();
+}
+
+function fmtWhen(epoch) {
+  return new Date(epoch * 1000).toLocaleString('es', { dateStyle: 'short', timeStyle: 'medium' });
+}
+
+function connMatches(filter, ...fields) {
+  return !filter || fields.some(f => String(f ?? '').toLowerCase().includes(filter));
+}
+
+function connIp(ip, origen) {
+  return `<span class="mono">${esc(ip)}</span>${origen ? ` <span class="port-tag">${esc(origen)}</span>` : ''}`;
+}
+
+function connGroups(rows, key) {
+  const groups = new Map();
+  rows.forEach(r => {
+    if (!groups.has(r[key])) groups.set(r[key], []);
+    groups.get(r[key]).push(r);
+  });
+  return groups;
+}
+
+function connTable(headers, rowsHtml) {
+  return `<div class="table-wrapper"><table class="conn-table"><thead><tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr></thead>` +
+    `<tbody>${rowsHtml}</tbody></table></div>`;
+}
+
+function renderConnHint() {
+  const c = connData.conexiones, a = connData.auditoria;
+  if (connTab === 'panel') {
+    return a.activo
+      ? `Peticiones al panel de DockerManager con la IP de origen. Se guardan ${a.retencion_dias} días.`
+      : 'La auditoría del panel está desactivada ([registro] auditoria en config.ini).';
+  }
+  return c.activo
+    ? `Muestreo cada ${c.intervalo_segundos} s: las conexiones más cortas pueden no aparecer. ` +
+      `Detrás de un proxy inverso se ve la IP del proxy. Se guardan ${c.retencion_dias} días.`
+    : `El muestreo de conexiones no está activo: ${c.motivo}`;
+}
+
+function renderConnByContainer(rows) {
+  const groups = connGroups(rows, 'contenedor');
+  return [...groups].map(([name, list]) => {
+    const ips = new Set(list.map(r => r.ip)).size;
+    const body = list.map(r => `<tr><td>${connIp(r.ip, r.origen)}</td><td>${r.puerto}</td><td>${esc(r.direccion)}</td>
+      <td>${fmtWhen(r.primeraVez)}</td><td>${fmtWhen(r.ultimaVez)}</td><td>${r.muestras}</td></tr>`).join('');
+    return `<h3 class="conn-group">${esc(name)} <span class="dim">· ${plural(ips, 'IP', 'IPs')}</span></h3>` +
+      connTable(['IP', 'Puerto', 'Dirección', 'Primera vez', 'Última vez', 'Muestras'], body);
+  }).join('');
+}
+
+function renderConnByIp(rows) {
+  const groups = connGroups(rows, 'ip');
+  return [...groups].map(([ip, list]) => {
+    const names = new Set(list.map(r => r.contenedor)).size;
+    const body = list.map(r => `<tr><td>${esc(r.contenedor)}</td><td>${r.puerto}</td><td>${esc(r.direccion)}</td>
+      <td>${fmtWhen(r.primeraVez)}</td><td>${fmtWhen(r.ultimaVez)}</td><td>${r.muestras}</td></tr>`).join('');
+    return `<h3 class="conn-group">${connIp(ip, list[0].origen)} <span class="dim">· ${plural(names, 'contenedor', 'contenedores')}</span></h3>` +
+      connTable(['Contenedor', 'Puerto', 'Dirección', 'Primera vez', 'Última vez', 'Muestras'], body);
+  }).join('');
+}
+
+function connStatus(code) {
+  const cls = code >= 400 ? 'conn-bad' : 'conn-ok';
+  return `<span class="${cls}">${code}</span>`;
+}
+
+function renderConnPanel(filter) {
+  const a = connData.auditoria;
+  const acciones = a.acciones.filter(r => connMatches(filter, r.ip, r.contenedor, r.ruta, r.detalle));
+  const peticiones = a.peticiones.filter(r => connMatches(filter, r.ip, r.contenedor, r.ruta));
+  const accRows = acciones.map(r => `<tr><td>${fmtWhen(r.momento)}</td><td class="mono">${esc(r.ip)}</td>
+    <td>${esc(r.metodo)}</td><td class="mono" title="${esc(r.ruta)}">${esc(r.detalle)}</td><td>${esc(r.contenedor)}</td>
+    <td>${connStatus(r.estado)}</td><td>${r.duracionMs} ms</td></tr>`).join('');
+  const petRows = peticiones.map(r => `<tr><td class="mono">${esc(r.ip)}</td><td>${esc(r.metodo)}</td>
+    <td class="mono">${esc(r.ruta)}</td><td>${esc(r.contenedor)}</td><td>${connStatus(r.estado)}</td>
+    <td>${r.total}</td><td>${fmtWhen(r.ultimaVez)}</td></tr>`).join('');
+  const ips = new Set(peticiones.map(r => r.ip)).size;
+  return `<h3 class="conn-group">Acciones <span class="dim">· cambios, terminales y logs</span></h3>` +
+    (accRows ? connTable(['Fecha', 'IP', 'Método', 'Ruta', 'Contenedor', 'Estado', 'Duración'], accRows)
+             : '<p class="dim">Sin acciones registradas.</p>') +
+    `<h3 class="conn-group">Todas las peticiones <span class="dim">· ${plural(ips, 'IP', 'IPs')}</span></h3>` +
+    (petRows ? connTable(['IP', 'Método', 'Ruta', 'Contenedor', 'Estado', 'Total', 'Última vez'], petRows)
+             : '<p class="dim">Sin peticiones registradas.</p>');
+}
+
+function renderConnections() {
+  if (!connData) return;
+  q('conn-hint').textContent = renderConnHint();
+  const filter = q('conn-filter').value.trim().toLowerCase();
+  if (connTab === 'panel') {
+    q('conn-list').innerHTML = renderConnPanel(filter);
+    return;
+  }
+  const dir = q('conn-dir').value;
+  const rows = connData.conexiones.conexiones.filter(r =>
+    (!dir || r.direccion === dir) && connMatches(filter, r.ip, r.contenedor, r.origen));
+  q('conn-list').innerHTML = rows.length
+    ? (connTab === 'ip' ? renderConnByIp(rows) : renderConnByContainer(rows))
+    : '<p class="dim" style="margin-top:8px">Sin conexiones registradas con estos filtros.</p>';
+}
+
+// ── Actividad ──────────────────────────────────────────────────────────────
+// Procesos (/api/actividad/procesos), conexiones abiertas y tráfico
+// (/api/actividad/red) en tiempo real. El histórico está en «Conexiones».
+const ACT_REFRESH_MS = 3000;
+// CPU y velocidades salen de comparar dos lecturas: la segunda se adelanta
+// para no tener las columnas vacías 3 s. El servidor no relee antes de 1 s.
+const ACT_SECOND_READ_MS = 1200;
+const ACT_TOP = 8;
+const ACT_SOURCES = {
+  resumen: ['procesos', 'red', 'metricas'],
+  procesos: ['procesos'],
+  conexiones: ['red'],
+  trafico: ['red'],
+};
+const ACT_URLS = {
+  procesos: '/api/actividad/procesos',
+  red: '/api/actividad/red',
+  metricas: '/api/system/metrics',
+};
+const ACT_SCOPES = { lan: 'Red local', internet: 'Internet', docker: 'Docker' };
+const ACT_STATES = {
+  R: 'En ejecución', S: 'En espera', D: 'Espera de disco', I: 'Inactivo', Z: 'Zombi', T: 'Detenido', t: 'Depurado', X: 'Terminado',
+};
+const ACT_PLACEHOLDERS = {
+  procesos: 'Filtrar por nombre, PID, usuario o contenedor',
+  conexiones: 'Filtrar por IP, puerto, contenedor o estado',
+  trafico: 'Filtrar por IP, puerto o contenedor',
+};
+const ACT_PROC_COLS = [
+  { key: 'pid', label: 'PID', width: 7, num: true },
+  { key: 'nombre', label: 'Proceso', width: 17 },
+  { key: 'contenedor', label: 'Contenedor', width: 16 },
+  { key: 'uid', label: 'Usuario', width: 10 },
+  { key: 'cpu', label: 'CPU', width: 9, num: true },
+  { key: 'memoria', label: 'RAM', width: 11, num: true },
+  { key: 'hilos', label: 'Hilos', width: 7, num: true },
+  { key: 'estado', label: 'Estado', width: 12 },
+  { key: 'segundos', label: 'Antigüedad', width: 11, num: true },
+];
+const act = { timer: null, tab: 'resumen', paused: false, loading: false, seq: 0, data: {}, sort: { key: 'cpu', desc: true } };
+
+function openActivity() {
+  closeActivity();
+  act.data = {};
+  act.paused = false;
+  q('act-pause').textContent = 'Pausar';
+  q('act-updated').textContent = '';
+  showModal('act-modal');
+  act.timer = setInterval(() => { if (!act.paused) loadActivity(); }, ACT_REFRESH_MS);
+  setActivityTab(act.tab);
+}
+
+function closeActivity() {
+  if (act.timer) { clearInterval(act.timer); act.timer = null; }
+  // Descarta las respuestas que sigan en camino.
+  act.seq++;
+  act.loading = false;
+}
+
+function toggleActivityPause() {
+  act.paused = !act.paused;
+  q('act-pause').textContent = act.paused ? 'Reanudar' : 'Pausar';
+  if (!act.paused) loadActivity();
+}
+
+async function fetchActivity(source) {
+  const res = await fetch(ACT_URLS[source]);
+  if (!res.ok) throw new Error(await apiError(res));
+  return res.json();
+}
+
+// force: al cambiar de pestaña no se espera a la petición en curso. El
+// temporizador sí, para no acumularlas si el servidor va lento.
+async function loadActivity(force = false) {
+  if (!act.timer || (act.loading && !force)) return;
+  const seq = ++act.seq;
+  const sources = ACT_SOURCES[act.tab];
+  const first = sources.some(s => !act.data[s]);
+  act.loading = true;
+  try {
+    const results = await Promise.all(sources.map(fetchActivity));
+    if (seq !== act.seq) return;
+    sources.forEach((s, i) => { act.data[s] = results[i]; });
+    renderActivity();
+    q('act-updated').textContent = 'Actualizado ' + clockTime();
+    if (first) setTimeout(() => { if (!act.paused) loadActivity(); }, ACT_SECOND_READ_MS);
+  } catch (err) {
+    if (seq === act.seq) q('act-updated').textContent = 'Error: ' + err.message;
+  } finally {
+    if (seq === act.seq) act.loading = false;
+  }
+}
+
+function setActivityTab(tab) {
+  act.tab = tab;
+  document.querySelectorAll('#act-modal .conn-tab').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === tab);
+    b.setAttribute('aria-selected', b.dataset.tab === tab);
+  });
+  q('act-controls').classList.toggle('hidden', tab === 'resumen');
+  q('act-dir-wrap').classList.toggle('hidden', tab !== 'conexiones');
+  q('act-scope-wrap').classList.toggle('hidden', tab === 'procesos');
+  q('act-filter').placeholder = ACT_PLACEHOLDERS[tab] || '';
+  q('act-filter').value = '';
+  q('act-list').scrollTop = 0;
+  renderActivity();
+  loadActivity(true);
+}
+
+function sortActivity(key) {
+  const numeric = ACT_PROC_COLS.find(c => c.key === key).num;
+  act.sort = { key, desc: act.sort.key === key ? !act.sort.desc : Boolean(numeric) };
+  renderActivity();
+}
+
+function renderActivity() {
+  if (ACT_SOURCES[act.tab].some(s => !act.data[s])) {
+    q('act-hint').textContent = '';
+    q('act-list').innerHTML = '<p class="dim">Cargando...</p>';
+    return;
+  }
+  const { procesos, red } = act.data;
+  const source = act.tab === 'procesos' ? procesos : red;
+  if (!source.activo) {
+    q('act-hint').textContent = '';
+    q('act-list').innerHTML = `<p class="act-warn">No se puede leer la actividad del servidor: ${esc(source.motivo)}</p>`;
+    return;
+  }
+  const filter = q('act-filter').value.trim().toLowerCase();
+  const render = { resumen: renderActSummary, procesos: renderActProcs, conexiones: renderActConns, trafico: renderActTraffic }[act.tab];
+  q('act-hint').textContent = activityHint();
+  q('act-list').innerHTML = (red?.aviso && act.tab !== 'procesos' ? `<p class="act-warn">${esc(red.aviso)}</p>` : '') + render(filter);
+}
+
+function activityHint() {
+  const { procesos, red } = act.data;
+  if (act.tab === 'procesos') {
+    return `${plural(procesos.total, 'proceso', 'procesos')} y ${plural(procesos.hilos, 'hilo', 'hilos')}. En CPU, 100 % es un núcleo completo.` +
+      (procesos.argumentos ? '' : ' Los argumentos están ocultos: pueden llevar contraseñas ([actividad] mostrar_argumentos en config.ini).');
+  }
+  if (act.tab === 'conexiones') {
+    const t = red.totales;
+    return `${plural(t.conexiones, 'conexión TCP', 'conexiones TCP')}: ${t.entrantes} entrantes, ${t.salientes} salientes, ${t.establecidas} establecidas.` +
+      (red.omitidas ? ` Se muestran ${red.conexiones.length}; ${red.omitidas} quedan fuera por el tope de config.ini.` : '');
+  }
+  if (act.tab === 'trafico') {
+    return 'Las IPs se ordenan por número de conexiones TCP, incluidas las que se acaban de cerrar. Los bytes solo se conocen por interfaz y por contenedor.';
+  }
+  return 'En CPU por proceso y contenedor, 100 % es un núcleo completo. La RAM de un contenedor suma la de sus procesos y cuenta varias veces la compartida.';
+}
+
+function actPct(v) { return v == null ? '—' : v.toFixed(1) + ' %'; }
+function actNum(v) { return `<td class="act-num">${v}</td>`; }
+function actIp(r) { return `<td title="${esc(r.ip)}${r.origen ? ` (${esc(r.origen)})` : ''}">${connIp(r.ip, r.origen)}</td>`; }
+function actUser(uid) { return uid === 0 ? 'root' : `UID ${uid}`; }
+function actOwner(name) { return name ? esc(name) : '<span class="dim">servidor</span>'; }
+function actScope(scope) { return `<span class="port-tag act-scope-${scope}">${ACT_SCOPES[scope]}</span>`; }
+
+function actAge(secs) {
+  const days = Math.floor(secs / 86400);
+  const hours = Math.floor(secs % 86400 / 3600);
+  const mins = Math.floor(secs % 3600 / 60);
+  if (days) return `${days}d ${hours}h`;
+  if (hours) return `${hours}h ${mins}m`;
+  return mins ? `${mins}m` : `${secs}s`;
+}
+
+function actPanel(title, rowsHtml) {
+  return `<section class="srv-panel"><h3>${title}</h3>${rowsHtml || '<p class="dim">Sin datos.</p>'}</section>`;
+}
+
+// Filas con barra relativa a la mayor: compara entre ellas, no contra un máximo.
+function actBars(items, value, label, text) {
+  const top = items.filter(i => value(i) > 0).sort((a, b) => value(b) - value(a)).slice(0, ACT_TOP);
+  const max = top.length ? value(top[0]) : 0;
+  return top.map(i => `<div class="srv-row"><span class="srv-row-k" title="${esc(label(i))}">${esc(label(i))}</span>` +
+    `${srvBar(value(i) / max * 100, '')}<span class="srv-row-v">${text(i)}</span></div>`).join('');
+}
+
+function renderActSummary() {
+  const { procesos, red, metricas: m } = act.data;
+  const { cpu, memory: mem } = m;
+  const t = red.totales, net = red.servidor;
+  const cores = cpu.cores_logical || 1;
+  const load = cpu.load_avg;
+  const cards = srvCard('CPU', `${cpu.pct.toFixed(1)}<small>%</small>`, plural(cores, 'núcleo', 'núcleos'),
+      levelOf(cpu.pct, SERVER_PCT_WARN, SERVER_PCT_CRIT)) +
+    srvCard('RAM', `${mem.pct.toFixed(1)}<small>%</small>`, `${fmtBytes(mem.used)} / ${fmtBytes(mem.total)}`,
+      levelOf(mem.pct, SERVER_PCT_WARN, SERVER_PCT_CRIT)) +
+    srvCard('Carga', load ? load[0].toFixed(2) : '—', load ? `5m ${load[1].toFixed(2)} · 15m ${load[2].toFixed(2)}` : 'no disponible',
+      load ? levelOf(load[0] / cores * 100, SERVER_PCT_WARN, 100) : '') +
+    srvCard('Recibe', fmtRate(net.recibidosBps), `${fmtBytes(net.recibidos)} desde el arranque`) +
+    srvCard('Envía', fmtRate(net.enviadosBps), `${fmtBytes(net.enviados)} desde el arranque`) +
+    (procesos.activo ? srvCard('Procesos', procesos.total, plural(procesos.hilos, 'hilo', 'hilos')) : '') +
+    srvCard('Conexiones', t.conexiones, `${t.entrantes} entran · ${t.salientes} salen`);
+
+  const procLabel = p => p.contenedor ? `${p.nombre} (${p.contenedor})` : p.nombre;
+  const ipLabel = i => i.origen ? `${i.ip} (${i.origen})` : i.ip;
+  const list = procesos.procesos || [];
+  const ipCount = i => i.conexiones;
+  return `<div class="srv-cards">${cards}</div><div class="srv-grid act-list-grid">` +
+    actPanel('Procesos con más CPU', actBars(list, p => p.cpu || 0, procLabel, p => actPct(p.cpu))) +
+    actPanel('Procesos con más RAM', actBars(list, p => p.memoria, procLabel, p => fmtBytes(p.memoria))) +
+    actPanel('Quién pide más al servidor', actBars(red.entrantes, ipCount, ipLabel, ipCount)) +
+    actPanel('A quién se conecta más el servidor', actBars(red.salientes, ipCount, ipLabel, ipCount)) +
+    `</div><h3 class="conn-group">Consumo por contenedor</h3>` + renderActGroups(procesos.grupos || [], red);
+}
+
+function renderActGroups(groups, red) {
+  // Sin red en la fila del servidor: su tráfico es el de toda la máquina,
+  // contenedores incluidos, y ya sale en las tarjetas.
+  const net = new Map(red.contenedores.map(c => [c.nombre, c]));
+  const rows = groups.map(g => {
+    const n = net.get(g.nombre);
+    return `<tr><td>${esc(g.nombre)}</td>${actNum(g.procesos)}${actNum(actPct(g.cpu))}${actNum(fmtBytes(g.memoria))}` +
+      `${actNum(fmtRate(n?.recibidosBps))}${actNum(fmtRate(n?.enviadosBps))}</tr>`;
+  }).join('');
+  return actTable([['Contenedor'], ['Procesos', 1], ['CPU', 1], ['RAM', 1], ['Recibe', 1], ['Envía', 1]], rows);
+}
+
+// cols: [título, esNumérica, esAncha]
+function actTable(cols, rowsHtml) {
+  if (!rowsHtml) return '<p class="dim">Sin datos con estos filtros.</p>';
+  const head = cols.map(([label, num, wide]) => `<th class="${num ? 'act-num' : wide ? 'act-wide' : ''}">${label}</th>`).join('');
+  return `<div class="table-wrapper"><table class="conn-table"><thead><tr>${head}</tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
+}
+
+function compareProcs(a, b) {
+  const { key, desc } = act.sort;
+  const x = a[key], y = b[key];
+  // Sin dato (CPU de un proceso recién visto) siempre al final.
+  if (x == null || y == null) return (x == null) - (y == null) || a.pid - b.pid;
+  const order = typeof x === 'string' ? x.localeCompare(y) : x - y;
+  return (desc ? -order : order) || a.pid - b.pid;
+}
+
+function renderActProcs(filter) {
+  const d = act.data.procesos;
+  const head = ACT_PROC_COLS.map(c => {
+    const on = act.sort.key === c.key;
+    const aria = on ? ` aria-sort="${act.sort.desc ? 'descending' : 'ascending'}"` : '';
+    return `<th${c.num ? ' class="act-num"' : ''} style="width:${c.width}%"${aria}><button class="act-sort" onclick="sortActivity('${c.key}')">` +
+      `${c.label}${on ? (act.sort.desc ? ' ↓' : ' ↑') : ''}</button></th>`;
+  }).join('');
+  const rows = d.procesos
+    .filter(p => connMatches(filter, p.pid, p.nombre, p.contenedor || 'servidor', actUser(p.uid), p.argumentos))
+    .sort(compareProcs)
+    .map(p => {
+      const detail = p.argumentos || p.nombre;
+      return `<tr>${actNum(p.pid)}<td class="mono" title="${esc(detail)}">${esc(detail)}</td><td title="${esc(p.contenedor)}">${actOwner(p.contenedor)}</td>` +
+        `<td>${actUser(p.uid)}</td>${actNum(actPct(p.cpu))}<td class="act-num" title="${actPct(p.memoriaPct)} de la RAM">${fmtBytes(p.memoria)}</td>` +
+        `${actNum(p.hilos)}<td>${esc(ACT_STATES[p.estado] || p.estado)}</td>${actNum(actAge(p.segundos))}</tr>`;
+    }).join('');
+  if (!rows) return '<p class="dim">Ningún proceso coincide con el filtro.</p>';
+  return `<div class="table-wrapper"><table class="conn-table act-procs"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function renderActConns(filter) {
+  const dir = q('act-dir').value, scope = q('act-scope').value;
+  const rows = act.data.red.conexiones
+    .filter(c => (!dir || c.direccion === dir) && (!scope || c.ambito === scope) &&
+      connMatches(filter, c.ip, c.puerto, c.contenedor, c.origen, c.estado))
+    .map(c => `<tr><td>${esc(c.contenedor)}</td><td>${esc(c.direccion)}</td>${actIp(c)}` +
+      `<td>${actScope(c.ambito)}</td>${actNum(c.puerto)}${actNum(c.puertoCliente)}<td class="mono">${esc(c.estado)}</td></tr>`).join('');
+  return actTable([['Contenedor'], ['Dirección'], ['IP', 0, 1], ['Red'], ['Puerto', 1], ['Puerto cliente', 1], ['Estado']], rows);
+}
+
+function renderActTraffic(filter) {
+  const { red } = act.data;
+  const scope = q('act-scope').value;
+  const ranking = (title, list) => Object.keys(ACT_SCOPES).filter(s => !scope || s === scope).map(s => {
+    const rows = list
+      .filter(i => i.ambito === s && connMatches(filter, i.ip, i.origen, ...i.contenedores, ...i.puertos))
+      .map(i => `<tr>${actIp(i)}${actNum(i.conexiones)}${actNum(i.establecidas)}` +
+        `<td title="${esc(i.contenedores.join(', '))}">${esc(i.contenedores.join(', '))}</td>` +
+        `<td class="mono" title="${i.puertos.join(', ')}">${i.puertos.join(', ')}</td></tr>`).join('');
+    return rows ? `<h3 class="conn-group">${title} <span class="dim">· ${ACT_SCOPES[s]}</span></h3>` +
+      actTable([['IP', 0, 1], ['Conexiones', 1], ['Establecidas', 1], ['Contenedores'], ['Puertos']], rows) : '';
+  }).join('');
+  const netRows = (list, extra) => [...list]
+    .sort((a, b) => (b.recibidosBps + b.enviadosBps) - (a.recibidosBps + a.enviadosBps) || (b.recibidos + b.enviados) - (a.recibidos + a.enviados))
+    .filter(n => connMatches(filter, n.nombre))
+    .map(n => `<tr><td>${esc(n.nombre)}${extra(n)}</td>${actNum(fmtRate(n.recibidosBps))}${actNum(fmtRate(n.enviadosBps))}` +
+      `${actNum(fmtBytes(n.recibidos))}${actNum(fmtBytes(n.enviados))}</tr>`).join('');
+  const netCols = first => [[first], ['Recibe', 1], ['Envía', 1], ['Total recibido', 1], ['Total enviado', 1]];
+  const rankings = ranking('Más conexiones al servidor', red.entrantes) + ranking('Más conexiones desde el servidor', red.salientes);
+  return (rankings || '<p class="dim">Ninguna IP coincide con estos filtros.</p>') +
+    `<h3 class="conn-group">Tráfico por contenedor</h3>` + actTable(netCols('Contenedor'), netRows(red.contenedores, () => '')) +
+    `<h3 class="conn-group">Tráfico por interfaz del servidor</h3>` +
+    actTable(netCols('Interfaz'), netRows(red.interfaces, n => n.principal ? ' <span class="port-tag">principal</span>' : ''));
+}
+
 // ── Pull image ─────────────────────────────────────────────────────────────
 function openPullModal() {
   q('pull-tag-input').value = '';
@@ -2255,12 +3091,13 @@ function closeModal(id) {
   if (id === 'term-modal') closeTerminal();
   if (id === 'proc-modal') currentProcId = null;
   if (id === 'server-modal') closeServer();
+  if (id === 'act-modal') closeActivity();
 }
 
 function closeAllModals() {
   ['setup-modal','login-modal','log-modal','stats-modal','inspect-modal','proc-modal',
    'sysinfo-modal','server-modal','pull-modal','term-modal','create-modal','history-modal','chpass-modal','cleanup-modal',
-   'update-modal','settings-modal']
+   'update-modal','settings-modal','conn-modal','act-modal']
     .forEach(id => q(id).classList.add('hidden'));
   if (statsWs) { statsWs.close(); statsWs = null; }
   if (statsChart) { statsChart.destroy(); statsChart = null; }
@@ -2270,6 +3107,7 @@ function closeAllModals() {
   if (termResizeObserver) { termResizeObserver.disconnect(); termResizeObserver = null; }
   currentProcId = null;
   closeServer();
+  closeActivity();
 }
 
 // ── UI helpers ─────────────────────────────────────────────────────────────

@@ -1,4 +1,5 @@
 import configparser
+import logging
 import os
 
 _INI_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.ini")
@@ -17,11 +18,47 @@ def _get_int(section: str, key: str, default: int, env: str | None = None) -> in
     return int(_get(section, key, str(default), env))
 
 
-PORT = _get_int("server", "port", 3000, env="PORT")
+_VERDADEROS = ("1", "true", "yes", "si", "on")
+_FALSOS = ("0", "false", "no", "off")
+
+
+def _getBool(section: str, key: str, default: bool) -> bool:
+    # Una errata no debe apagar en silencio algo como la auditoría: se avisa
+    # y se usa el valor por defecto.
+    valor = _get(section, key, str(default)).strip().lower()
+    if valor in _VERDADEROS:
+        return True
+    if valor in _FALSOS:
+        return False
+    logging.getLogger(__name__).warning("[%s] %s = %r no es un booleano válido; se usa %s",
+                                        section, key, valor, default)
+    return default
+
+
+def _getIntMinimo(section: str, key: str, default: int, minimo: int) -> int:
+    # Un intervalo de 0 haría girar el hilo sin pausa contra Docker.
+    valor = _get_int(section, key, default)
+    if valor < minimo:
+        logging.getLogger(__name__).warning("[%s] %s = %d es menor que %d; se usa %d",
+                                            section, key, valor, minimo, minimo)
+        return minimo
+    return valor
+
+
+PORT = _get_int("server", "port", 3080, env="PORT")
 BIND_HOST = _get("server", "bind_host", "0.0.0.0", env="HOST")
+# Puerto HTTPS del Caddy propio (tls.py). En Docker lo resuelve
+# docker-puertos.sh (Ajustes > HTTPS, si no config.ini) y llega por el entorno.
+httpsPort = _get_int("server", "https_port", 3443, env="HTTPS_PORT")
 
 DATA_DIR = _get("docker", "data_dir", "./data", env="DATA_DIR")
 DOCKER_SOCKET = _get("docker", "docker_socket", "/var/run/docker.sock")
+# Contenedores que la web no deja detener, pausar, eliminar ni desconectar
+# (main.py, _exigir_no_protegido): el Caddy propio es la entrada a la web.
+contenedoresProtegidos = frozenset(
+    nombre.strip() for nombre in _get("docker", "contenedores_protegidos", "dockermanager-caddy").split(",")
+    if nombre.strip()
+)
 
 SESSION_COOKIE_NAME = _get("security", "session_cookie_name", "dm_session")
 SESSION_MAX_AGE_DAYS = _get_int("security", "session_max_age_days", 30)
@@ -31,7 +68,19 @@ MAX_LOGIN_ATTEMPTS = _get_int("security", "max_login_attempts", 5)
 LOCKOUT_MINUTES = _get_int("security", "lockout_minutes", 15)
 # IPs o redes CIDR de proxies inversos de confianza. Solo de ellas se acepta
 # X-Forwarded-For; vacío = se usa siempre la IP de la conexión.
-proxiesConfiables = _get("security", "trusted_proxies", "")
+# En Docker, TRUSTED_PROXIES=caddy (docker-compose.yml): el nombre del proxy,
+# que seguridad.ProxiesConfiables resuelve porque su IP cambia.
+proxiesConfiables = _get("security", "trusted_proxies", "", env="TRUSTED_PROXIES")
+
+# HTTPS con el Caddy propio (tls.py). Todo lo fija docker-compose.yml; sin
+# CADDY_ADMIN_URL (ejecución sin Docker) Ajustes > HTTPS queda informativo.
+caddyAdminUrl = os.getenv("CADDY_ADMIN_URL", "").strip().rstrip("/")
+caddyUpstreamHost = os.getenv("CADDY_UPSTREAM_HOST", "").strip() or "dockermanager"
+# IPs del servidor en la LAN, calculadas en el host por docker-up.sh: desde
+# dentro del contenedor solo se ve la del puente de Docker.
+hostLanIps = tuple(os.getenv("HOST_LAN_IPS", "").replace(",", " ").split())
+# HTTPS_ENABLED=false en .env: salida de emergencia, fuerza el proxy a HTTP.
+httpsBloqueado = os.getenv("HTTPS_ENABLED", "").strip().lower() == "false"
 
 CDN_JSDELIVR = _get("cdn", "jsdelivr", "https://cdn.jsdelivr.net")
 
@@ -47,6 +96,20 @@ UPDATE_DIR = _get("actualizacion", "directorio", "./data/actualizacion", env="AC
 servidorTempAviso = _get_int("servidor", "temperatura_aviso", 70)
 servidorTempCritica = _get_int("servidor", "temperatura_critica", 85)
 servidorRutaDisco = _get("servidor", "ruta_disco", "/")
+
+# Registro de actividad (registro.py, conexiones.py, auditoria.py): quién se
+# conecta a cada contenedor y quién usa el panel, en DATA_DIR/registro.db.
+registroAuditoria = _getBool("registro", "auditoria", True)
+registroConexiones = _getBool("registro", "conexiones", True)
+registroIntervaloConexiones = _getIntMinimo("registro", "intervalo_conexiones_segundos", 15, 1)
+registroRetencionDias = _get_int("registro", "retencion_dias", 30)
+registroVolcadoSegundos = _getIntMinimo("registro", "volcado_segundos", 10, 1)
+registroMaxFilas = _get_int("registro", "max_filas", 200_000)
+
+# Ventana «Actividad» (procesos.py, trafico.py). Los argumentos de los procesos
+# suelen llevar contraseñas o tokens: solo se envían al navegador si se pide.
+actividadMostrarArgumentos = _getBool("actividad", "mostrar_argumentos", False)
+actividadMaxConexiones = _getIntMinimo("actividad", "max_conexiones", 1000, 1)
 
 CLEANUP_DEFAULT_DAYS = _get_int("limpieza", "dias_por_defecto", 30)
 CLEANUP_MAX_DAYS = _get_int("limpieza", "dias_maximos", 3650)

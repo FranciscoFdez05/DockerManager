@@ -1,0 +1,33 @@
+# Configuración de ARRANQUE de Caddy. La de verdad la manda la aplicación.
+#
+# Caddy está siempre levantado y es quien publica los puertos y termina el TLS.
+# El interruptor vive en Ajustes > HTTPS: la aplicación genera la configuración
+# equivalente con `tls internal` y la carga por la API de admin
+# (POST :2019/load). Caddy emite el certificado con su CA interna y abre el
+# HTTPS en su propio puerto, sin reiniciar ningún contenedor.
+#
+# Este fichero es el estado seguro: proxy en claro. Se usa en el primer
+# arranque; después manda --resume (ver docker-compose.yml) y, por si se
+# separasen, la app reaplica el estado guardado al arrancar (tls.py, converger).
+
+{
+	# En la red interna de Compose, para que la app pueda llamarla. NO se
+	# publica al host: quien la alcanza reconfigura el proxy entero.
+	admin :2019 {
+		origins caddy:2019 localhost:2019 127.0.0.1:2019
+	}
+
+	# Sin esto Caddy intentaría gestionar certificados por su cuenta y montar
+	# un redirector en el 80, que aquí no se publica.
+	auto_https off
+}
+
+# Puerto HTTP, en claro. Sigue así también con el HTTPS activo: si el
+# certificado deja de valer, por aquí se sigue entrando.
+#
+# Sin timeouts ni compresión, igual que la configuración que genera tls.py:
+# los WebSockets de logs, estadísticas y terminal duran lo que la pestaña, y la
+# app ya comprime con GZipMiddleware.
+:{$PORT:3080} {
+	reverse_proxy {$UPSTREAM:dockermanager}:{$PORT:3080}
+}

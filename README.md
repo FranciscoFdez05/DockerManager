@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.2.0-blue" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.3.0-blue" alt="Version"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -58,15 +58,32 @@
 ### Security
 - Session cookie: `HttpOnly`, `SameSite=Strict`; the session expires server-side and survives container restarts (only its HMAC is stored in the data volume); logout and password changes invalidate it
 - Password hashing: bcrypt (cost 12)
-- Brute-force protection: 5 failed attempts → 15-minute IP lockout. `X-Forwarded-For` is ignored unless the connection comes from a proxy listed in `trusted_proxies`
+- Brute-force protection: 5 failed attempts → 15-minute IP lockout. `X-Forwarded-For` is ignored unless the connection comes from a proxy listed in `trusted_proxies` (IPs, CIDRs or host names; in Docker, the bundled Caddy)
+- Optional HTTPS on the LAN, managed from **Settings → HTTPS** without restarting anything: the bundled Caddy issues and renews the certificate with its internal CA. The HTTP port always stays plain as a fallback; over HTTPS the session cookie is `Secure`
 - Login runs bcrypt even for unknown usernames, so response time does not reveal valid users
 - WebSockets (logs, stats, terminal) reject handshakes whose `Origin` does not match the host
 - CDN scripts and styles pinned with Subresource Integrity (`integrity`)
 - Container runs as a non-root user with a read-only filesystem, `cap_drop: ALL` and `no-new-privileges`
+- `pid: host` (for the Connections and Activity windows) lets the app see every host process and its arguments. With the Docker socket mounted it was already root-equivalent, so the added risk is small; remove that line and set `[registro] conexiones = false` if you do not want it. If the Docker daemon uses `userns-remap`, the container will not start with `pid: host`: remove the line
 - XSS mitigation: all dynamic content escaped; CSP headers
 - Anti-clickjacking: `X-Frame-Options: DENY`
 - MIME sniffing prevention: `X-Content-Type-Options: nosniff`
 - Timing-safe credential comparison via `secrets.compare_digest()`
+
+### Connections and audit log
+- **Connections** window with three tabs: **By container** (which IPs connect to each container), **By IP** (which containers each IP connects to) and **Panel** (who used DockerManager and what they did)
+- Every few seconds (15 by default) the app reads the TCP sockets of each running container (`/proc/<pid>/net/tcp` and `tcp6`) and of the host itself (SSH and other non-container services). Each connection is classified as incoming (to a listening port) or outgoing, and IPs that belong to another container are labelled with its name
+- Every request to the panel is logged with its client IP, route, target container and HTTP status, including failed logins and requests rejected for lack of session. Changes (start, stop, delete...), terminals and log streams are also kept one by one with date and duration
+- Stored in SQLite (`registro.db` in the data volume), aggregated so the UI polling does not pile up rows. Anything not seen for 30 days is deleted (IPs are personal data), and each table is capped at 200,000 rows. Requests that never reach a known route (no session, 404) are grouped as `/api/*` so made-up URLs cannot create new rows
+- Limitations: it is sampling, so a connection shorter than the interval may be missed (closing connections in `TIME_WAIT` are counted, which catches most short requests). Behind a reverse proxy you see the proxy's IP; the bundled Caddy container shows the real client IPs of the panel. Containers with `network_mode: host` appear under the host. TCP only
+
+### Real-time activity
+- **Activity** window with four tabs, refreshed every 3 seconds: **Summary**, **Processes**, **Connections** and **Traffic**. It can be paused
+- Host processes with PID, container, UID, CPU (100% = one core), RAM, threads, state and age, sortable and filterable
+- TCP connections open right now, with their state and classified as LAN, Internet or Docker. The history lives in the Connections window
+- IPs with the most connections to and from the server, and network speed per container and per interface
+- Process arguments never leave the server unless you enable `[actividad] mostrar_argumentos`: they often carry passwords or tokens
+- Limitations: it relies on `pid: host` and asks for no further privileges, so bytes are known per container and per interface, not per IP, and each connection is attributed to a container, not to a process. A public IPv6 address from your own LAN is shown as Internet. TCP only
 
 ### Telegram notifications (optional)
 - Alerts about crashed containers (non-zero exit code), OOM kills, `unhealthy` healthchecks and restart loops
@@ -86,7 +103,7 @@ Installable as a desktop or mobile app via Chrome, Edge, or Safari.
 - **Docker Engine** with the Compose plugin (`docker compose`) — the recommended path
 - Access to the Docker socket (`/var/run/docker.sock`)
 - A POSIX shell (`sh`), plus `awk` and `openssl` (or `/dev/urandom`) for `docker-up.sh`
-- A free TCP port on the host (default `3000`)
+- Two free TCP ports on the host: HTTP (default `3080`) and HTTPS (default `3443`)
 
 Only if you install natively instead of with Docker (`install.sh`, Ubuntu + systemd):
 
@@ -118,7 +135,7 @@ cd DockerManager
 ./docker-up.sh
 ```
 
-`docker-up.sh` creates the `.env` with a freshly generated `SECRET_KEY`, reads the listening port from `[server] port` in `config.ini`, and brings the stack up published on all interfaces. It prints the LAN URL when it finishes.
+`docker-up.sh` creates the `.env` with a freshly generated `SECRET_KEY`, resolves the HTTP and HTTPS ports (the ones chosen in **Settings → HTTPS**, otherwise `[server] port` and `https_port` in `config.ini`), and brings the stack up: the app plus its own Caddy proxy (`dockermanager-caddy`), which publishes both ports on all interfaces. The app itself publishes no port. It prints the LAN URL when it finishes.
 
 It also writes `DM_UID`, `DM_GID` (your user) and `DOCKER_GID` (group owning `/var/run/docker.sock`) to the `.env`: the container runs as that user, not as root, and a one-shot `dockermanager-permisos` service hands the data volume over to it before the app starts. Keep in mind that access to the Docker socket is still equivalent to root on the host.
 
@@ -136,18 +153,28 @@ Everything is set in `config.ini`. Environment variables (`DATA_DIR`, `PORT`, `H
 
 | Section | Key | Default | Description |
 |---|---|---|---|
-| `server` | `port` | `3000` | Listening port |
+| `server` | `port` | `3080` | Listening port. In Docker, the plain HTTP port published by Caddy |
+| `server` | `https_port` | `3443` | HTTPS port published by Caddy (Docker only) |
 | `server` | `bind_host` | `0.0.0.0` | Bind address |
 | `docker` | `data_dir` | `./data` | Where `config.json` (user + password hash) is stored |
 | `docker` | `docker_socket` | `/var/run/docker.sock` | Docker Unix socket |
+| `docker` | `contenedores_protegidos` | `dockermanager-caddy` | Containers the web UI will not stop, pause, remove or disconnect (comma-separated) |
 | `security` | `session_max_age_days` | `30` | Session lifetime |
 | `security` | `bcrypt_cost` | `12` | bcrypt hashing cost |
 | `security` | `max_login_attempts` | `5` | Failed logins before lockout |
 | `security` | `lockout_minutes` | `15` | Lockout duration |
-| `security` | `trusted_proxies` | empty | Comma-separated IPs/CIDRs of reverse proxies whose `X-Forwarded-For` is trusted |
+| `security` | `trusted_proxies` | empty | Comma-separated IPs, CIDRs or host names of reverse proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are trusted. Host names are re-resolved every 30 s. Docker sets `TRUSTED_PROXIES=caddy` |
 | `servidor` | `temperatura_aviso` | `70` | Warning temperature (°C) when the sensor does not publish its own |
 | `servidor` | `temperatura_critica` | `85` | Critical temperature (°C) when the sensor does not publish its own |
 | `servidor` | `ruta_disco` | `/` | Path whose filesystem the Server window measures |
+| `registro` | `auditoria` | `true` | Log every request to the panel (IP, route, container, status) |
+| `registro` | `conexiones` | `true` | Sample the TCP connections of each container and of the host. Needs `pid: host` in `docker-compose.yml` |
+| `registro` | `intervalo_conexiones_segundos` | `15` | Sampling interval |
+| `registro` | `retencion_dias` | `30` | Days kept since an entry was last seen. `0` = never delete |
+| `registro` | `volcado_segundos` | `10` | How often buffered requests are written to disk |
+| `registro` | `max_filas` | `200000` | Row cap per table; the oldest rows are deleted first so a request flood cannot fill the disk. `0` = no cap |
+| `actividad` | `mostrar_argumentos` | `false` | Show the full command line of each process. It may contain passwords or tokens |
+| `actividad` | `max_conexiones` | `1000` | Maximum open connections sent to the browser. Totals and rankings count them all |
 | `telegram` | `notificar` | all | Alert categories: `sistema`, `contenedores`, `seguridad`, `actualizaciones`, `recursos` |
 | `telegram` | `timeout_segundos` | `10` | Timeout of each Telegram API request |
 | `telegram` | `intervalo_segundos` | `60` | How often resources and updates are checked |
@@ -179,16 +206,39 @@ For a native install, set them with `sudo systemctl edit dockergestor` (`[Servic
 
 What has already been notified (published version, last update result) is stored in `telegram.json` in the data directory, so a restart does not repeat it.
 
+#### HTTPS
+
+Same architecture as httpWebServer and PorfolioManager: the stack has its own Caddy in front, and the app reconfigures it on the fly through its admin API (`caddy:2019`, reachable only inside the Compose network). Caddy issues the certificate with its internal CA (`tls internal`) and renews it on its own. The HTTP port (`3080`) always stays plain, also with HTTPS on, so a certificate problem never locks you out. HTTPS runs on its own port (`3443`).
+
+From **Settings → HTTPS**:
+
+1. **Issue the certificate.** It covers the address you are using plus the server's LAN IPs. Nothing is switched on yet: the HTTPS port only serves a test page.
+2. **Install the CA on each device.** Download it from `/ca.crt` (public, no login needed: it is the public part of the CA; the private key stays in Caddy's volume). Check that the SHA-256 fingerprint shown by the device matches the one in Settings. On iPhone, also enable it under *Settings → General → About → Certificate Trust Settings*.
+3. **Check this device.** The browser opens an encrypted connection to the HTTPS port and reports whether it trusts the certificate.
+4. **Enable HTTPS.** Applied instantly, without restarting anything.
+
+**Diagnostics** checks every step from the server, with real TLS handshakes name by name. Ports can be changed from the same screen and are applied by running `./docker-up.sh` (Docker only opens ports when it creates the containers). The state is stored in `tls/estado.json` in the data volume.
+
+| Variable | Description |
+|---|---|
+| `HTTPS_ENABLED` | `false` forces the proxy to plain HTTP (emergency switch). Apply it with `./docker-up.sh` |
+
+Without Docker (native install) there is no Caddy, and the HTTPS screen is informational only: put your own TLS proxy in front and add it to `trusted_proxies`.
+
+Caddy runs as root inside its container, like in the other two projects. The official image keeps its CA and config in root-owned `/data` and `/config`, and its binary carries the port-binding capability, which breaks with `cap_drop: ALL`. It does get `no-new-privileges`.
+
+> **Warning:** the HTTP port also goes through Caddy. Stopping or removing `dockermanager-caddy` cuts off access to the web UI until you run `./docker-up.sh` on the server again, so the web UI refuses to stop, pause, remove or disconnect it from its network (it can still be restarted). The list of protected containers is `[docker] contenedores_protegidos` in `config.ini`. Do not use `docker compose down -v`: it deletes Caddy's volume and its CA, and you would have to install a new one on every device. `docker-update.sh` copies the CA to `backups/caddy-pki` (which includes its private key) before each update.
+
 ### Updating
 
 ```bash
 ./docker-update.sh
 ```
 
-**From the web UI** — click the version badge in the header (`v1.2.0`) to open the update
+**From the web UI** — click the version badge in the header (`v1.3.0`) to open the update
 dropdown: installed vs. latest published version (read from `version.py` on the GitHub
 branch), **Check versions** and **Update now**. A dot appears on the badge when a new version
-is out. **Update now** opens a confirmation window with both versions and the release notes of
+is out. Both buttons open the update window, with both versions and the release notes of
 every version in between, read from `CHANGELOG.md` on the same branch. Both files are read
 from the branch's latest commit, resolved through the GitHub API, so **Check versions** sees a
 new release right after it is pushed instead of up to 5 minutes later (GitHub's raw CDN cache).
@@ -200,6 +250,16 @@ every 30 s) picks it up and runs `docker-update.sh`. Install it once:
 sudo ./tools/actualizador/instalar-vigilante.sh
 ```
 
+After confirming, the same window shows each step as the server reports it: request picked up,
+local checks, download, image build, restart and health check, with the time each one took. You
+can close it (the update keeps running on the server) and reopen it with **Ver cómo va** on the
+version badge. When it finishes it offers **Recargar**. If the new version does not start, the script
+goes back to the version that was running, and the window shows the failed step, the script output
+and **Reintentar**.
+
+> If you installed the watcher on 1.2.0 or earlier, run the installer once more after updating: the
+> systemd unit now launches the script with `sh`, so it no longer depends on its executable bit.
+
 Or manually:
 
 ```bash
@@ -210,7 +270,7 @@ docker compose down
 ## 📋 Usage guide 🕹️
 ---
 
-Open `http://<host-ip>:<port>` from any device on the same network (default port `3000`, change it in `config.ini` and re-run the script). On first launch, you will be prompted to create an admin account. Credentials are stored persistently in a Docker volume (`dockermanager-data`).
+Open `http://<host-ip>:<port>` from any device on the same network (default port `3080`, change it in **Settings → HTTPS** or `config.ini` and re-run `./docker-up.sh`). On first launch, you will be prompted to create an admin account. Credentials are stored persistently in a Docker volume (`dockermanager-data`).
 
 From there:
 
@@ -219,9 +279,9 @@ From there:
 - **System** — host and daemon info, plus the prune button.
 - **Server** — host status: CPU, memory, disk, temperatures and history chart. Running in the container, CPU, load, memory, disk I/O and temperatures are the host's (`/proc` and `/sys` are not isolated per container). Host network traffic and processes are not shown: in bridge mode the container only sees its own. Temperatures need a hardware sensor exposed in `/sys/class/hwmon`; virtual machines usually have none.
 - **Clean up** — header button that previews old unused images/volumes before deleting them. The default age is `[limpieza] dias_por_defecto` in `config.ini`.
-- **Settings** — gear button in the header. Read-only view of the configuration in force (`config.ini` and `.env`), grouped into *Account and security*, *Alerts*, *Updates* and *Server and cleanup*, plus the related actions: change password, Telegram test message, check/run update and open the clean-up window. Values are still changed in `config.ini` / `.env` and applied on restart. The Telegram token is never sent to the browser, not even masked.
+- **Settings** — gear button in the header. Read-only view of the configuration in force (`config.ini` and `.env`), grouped into *Account and security*, *HTTPS*, *Alerts*, *Updates* and *Server and cleanup*, plus the related actions: change password, Telegram test message, check/run update and open the clean-up window. Values are still changed in `config.ini` / `.env` and applied on restart. The Telegram token is never sent to the browser, not even masked.
 
-If another machine on the LAN cannot connect, open the port in the server's firewall.
+If another machine on the LAN cannot connect, open both ports in the server's firewall (`sudo ufw allow 3080/tcp && sudo ufw allow 3443/tcp`).
 
 ### Project structure
 
@@ -233,7 +293,9 @@ DockerManager/
 ├── requirements.txt
 ├── Dockerfile
 ├── docker-compose.yml
-├── docker-up.sh         # Startup script (.env + port + compose up)
+├── docker-up.sh         # Startup script (.env + ports + compose up)
+├── docker-puertos.sh    # Port resolution shared by docker-up.sh and docker-update.sh
+├── Caddyfile            # Caddy boot config (plain HTTP); the app loads the real one
 ├── install.sh           # Native installer (Ubuntu + systemd)
 ├── docker-update.sh    # Update + health check + auto-rollback
 ├── actualizacion.py     # Version check + update request for the host watcher
@@ -244,6 +306,14 @@ DockerManager/
 ├── servidor.py          # Host metrics: CPU, memory, disk, temperatures
 ├── ajustes.py           # Read-only configuration summary for the Settings screen
 ├── seguridad.py         # Session, login rate limiting, client IP, WebSocket Origin check
+├── tls.py               # HTTPS: Caddy admin API, certificate state, diagnostics
+├── conexiones.py        # Reads each container's TCP sockets from /proc
+├── procesos.py          # Host processes: CPU, memory and container
+├── trafico.py           # Open connections, busiest IPs and network speed
+├── ritmos.py            # Rates computed from kernel counters
+├── registro.py          # SQLite activity log (connections, requests, actions)
+├── auditoria.py         # ASGI middleware that logs every request and WebSocket
+├── tareas.py            # Periodic background thread
 ├── clienteDocker.py     # Shared Docker client
 ├── tests/               # pytest suite
 ├── tools/actualizador/  # Host watcher (systemd timer) that runs docker-update.sh
@@ -313,6 +383,35 @@ DockerManager/
 | `POST` | `/api/limpieza` | Delete them: `{"dias": 30, "tipos": ["imagenes", "volumenes"]}` |
 | `GET` | `/api/actualizacion` | Installed / published version and update status (`?refrescar=1` skips the cache) |
 | `POST` | `/api/actualizacion` | Request an update from the host watcher |
+
+#### Connections and audit log
+
+| Method | Route | Description |
+|---|---|---|
+| `GET` | `/api/conexiones` | Connections seen per container (`?contenedor=`, `?ip=`, `?direccion=entrante\|saliente`, `?limite=`). `activo`/`motivo` explain whether sampling is running |
+| `GET` | `/api/auditoria` | Requests to the panel, aggregated (`peticiones`), and individual actions (`acciones`). Filters: `?ip=`, `?contenedor=`, `?limite=` |
+
+#### Activity
+
+| Method | Route | Description |
+|---|---|---|
+| `GET` | `/api/actividad/procesos` | Host processes (`procesos`) and usage added up per container (`grupos`). `cpu` is `null` on the first reading |
+| `GET` | `/api/actividad/red` | Open connections, IPs with the most connections (`entrantes`, `salientes`) and network speed per container and interface |
+
+Both return `activo: false` and `motivo` when the app cannot see the host processes.
+
+#### HTTPS
+
+| Method | Route | Description |
+|---|---|---|
+| `GET` | `/ca.crt` | Caddy's root CA certificate (public, no session) |
+| `GET` | `/api/ajustes/https` | HTTPS state, ports, CA fingerprint |
+| `POST` | `/api/ajustes/https/emitir` | Issue (or re-issue) the certificate |
+| `POST` | `/api/ajustes/https/comprobar` | Bring up the test page so the browser can check the device |
+| `POST` | `/api/ajustes/https/activar` | Enable HTTPS |
+| `POST` | `/api/ajustes/https/desactivar` | Disable HTTPS (the CA is kept) |
+| `PUT` | `/api/ajustes/https/puertos` | Choose ports: `{"puertoHttp": 3080, "puertoHttps": 3443}` |
+| `GET` | `/api/ajustes/https/diagnostico` | Step-by-step check with real TLS handshakes |
 
 #### WebSockets
 

@@ -8,6 +8,8 @@
 - ``ipCliente`` y ``origenPermitido``: IP real del cliente (solo se fía de
   X-Forwarded-For si la conexión llega de un proxy de confianza) y defensa
   contra Cross-Site WebSocket Hijacking.
+- ``ProxiesConfiables`` y ``esConexionHttps``: proxies de confianza también
+  por nombre de host (el Caddy de docker-compose.yml) y esquema original.
 """
 
 import hashlib
@@ -16,12 +18,14 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import secrets
+import socket
 import tempfile
 import threading
 import time
 from collections import defaultdict
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
@@ -313,6 +317,118 @@ def parsearProxies(texto: str) -> list[RedIp]:
         [IPv4Network('127.0.0.1/32'), IPv4Network('172.16.0.0/12')]
     """
     return [ipaddress.ip_network(parte.strip(), strict=False) for parte in texto.split(",") if parte.strip()]
+
+
+# Nombre de host (etiquetas de letras, dígitos y guion). Lo que no sea IP, red
+# ni esto se rechaza: un error de tecleo no debe convertirse en «sin proxies».
+_reNombreHost = re.compile(r"^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
+
+
+def _resolverNombre(nombre: str) -> list[str]:
+    """IPs de un nombre según el DNS del sistema (en Docker, el de Compose)."""
+    return sorted({info[4][0] for info in socket.getaddrinfo(nombre, None)})
+
+
+class ProxiesConfiables:
+    """Proxies de confianza por IP, red CIDR o nombre de host.
+
+    Los nombres existen por el Caddy de docker-compose.yml: su IP la asigna
+    Docker y cambia al recrear el contenedor, así que no se puede fijar en
+    config.ini. Tampoco vale confiar en todo el rango privado: la IP real de un
+    cliente de la LAN también es privada, y ``ipCliente`` la saltaría como si
+    fuera un proxy para quedarse con la que el cliente haya inventado.
+
+    Cada nombre se resuelve como mucho una vez cada ``ttlSegundos`` (también
+    cuando falla, para no consultar el DNS en cada petición con el proxy
+    caído). Es iterable: se recorre como la lista de ``parsearProxies``.
+
+    Args:
+        texto: IPs, redes CIDR o nombres separados por comas. Vacío = ninguno.
+        resolver: Función nombre -> lista de IPs. Inyectable para tests.
+        ttlSegundos: Vida de cada resolución en caché.
+        reloj: Reloj monótono.
+
+    Raises:
+        ValueError: Si alguna entrada no es IP, red ni nombre de host válido.
+
+    Example:
+        >>> list(ProxiesConfiables("10.0.0.1, caddy", resolver=lambda n: ["172.18.0.3"]))
+        [IPv4Network('10.0.0.1/32'), IPv4Network('172.18.0.3/32')]
+    """
+
+    def __init__(
+        self,
+        texto: str,
+        resolver: Callable[[str], list[str]] = _resolverNombre,
+        ttlSegundos: float = 30,
+        reloj: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._fijas: list[RedIp] = []
+        self._nombres: list[str] = []
+        for parte in (p.strip() for p in texto.split(",")):
+            if not parte:
+                continue
+            try:
+                self._fijas.append(ipaddress.ip_network(parte, strict=False))
+            except ValueError:
+                if not _reNombreHost.match(parte.lower()):
+                    raise ValueError(f"Proxy de confianza no válido: {parte!r}") from None
+                self._nombres.append(parte.lower())
+        self._resolver = resolver
+        self._ttl = ttlSegundos
+        self._reloj = reloj
+        self._cerrojo = threading.Lock()
+        self._cache: dict[str, tuple[float, list[RedIp]]] = {}
+
+    def _resueltas(self, nombre: str) -> list[RedIp]:
+        ahora = self._reloj()
+        with self._cerrojo:
+            guardado = self._cache.get(nombre)
+            if guardado and ahora - guardado[0] < self._ttl:
+                return guardado[1]
+        try:
+            redes = [ipaddress.ip_network(ip, strict=False) for ip in self._resolver(nombre)]
+        except (OSError, ValueError) as error:
+            # Sin resolución no se confía en nadie por ese nombre: la IP de la
+            # conexión pasa a ser la del cliente, que es lo seguro.
+            logger.warning("No se pudo resolver el proxy de confianza %s: %s", nombre, error)
+            redes = []
+        with self._cerrojo:
+            self._cache[nombre] = (ahora, redes)
+        return redes
+
+    def __iter__(self) -> Iterator[RedIp]:
+        yield from self._fijas
+        for nombre in self._nombres:
+            yield from self._resueltas(nombre)
+
+    def __bool__(self) -> bool:
+        return bool(self._fijas or self._nombres)
+
+
+def esConexionHttps(ipConexion: str | None, cabeceras: Mapping[str, str],
+                    proxiesConfiables: Iterable[RedIp], esquemaDirecto: str) -> bool:
+    """True si el navegador ha llegado por HTTPS.
+
+    Detrás de Caddy la app siempre recibe HTTP: el esquema original llega en
+    X-Forwarded-Proto, que solo se cree si la conexión viene de un proxy de
+    confianza (cualquier otro podría escribirla).
+
+    Args:
+        ipConexion: IP del extremo TCP.
+        cabeceras: Cabeceras de la petición.
+        proxiesConfiables: Redes de proxies inversos de confianza.
+        esquemaDirecto: Esquema de la conexión con la app (``http``, ``ws``...).
+
+    Returns:
+        ``True`` si la conexión original es cifrada.
+    """
+    if esquemaDirecto in ("https", "wss"):
+        return True
+    if not ipConexion or not _enRedes(ipConexion, proxiesConfiables):
+        return False
+    proto = (cabeceras.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return proto in ("https", "wss")
 
 
 def _enRedes(ip: str, redes: Iterable[RedIp]) -> bool:

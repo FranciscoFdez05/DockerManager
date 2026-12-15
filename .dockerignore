@@ -12,3 +12,7 @@ tools
 .venv
 .pytest_cache
 tests
+backups
+Caddyfile
+docker-puertos.sh
+docker-up.sh

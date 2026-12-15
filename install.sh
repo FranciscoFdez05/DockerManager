@@ -33,14 +33,14 @@ python3 -c "import venv" 2>/dev/null || {
 # Copiar archivos
 echo "Instalando archivos en $APP_DIR..."
 sudo mkdir -p "$APP_DIR/static"
-sudo cp main.py config.py version.py actualizacion.py limpieza.py servidor.py telegrama.py avisos.py ajustes.py seguridad.py clienteDocker.py requirements.txt "$APP_DIR/"
+sudo cp main.py config.py version.py actualizacion.py limpieza.py servidor.py telegrama.py avisos.py configTelegram.py ajustes.py seguridad.py tls.py clienteDocker.py registro.py conexiones.py auditoria.py tareas.py ritmos.py procesos.py trafico.py requirements.txt "$APP_DIR/"
 [ -f "$APP_DIR/config.ini" ] || sudo cp config.ini "$APP_DIR/"
-sudo cp static/index.html static/style.css static/app.js "$APP_DIR/static/"
+sudo cp -r static/. "$APP_DIR/static/"
 sudo chown -R "$CURRENT_USER:$CURRENT_USER" "$APP_DIR"
 
 # Puerto leido de config.ini (usado solo para mostrar la URL final)
 PORT=$(grep -E '^port\s*=' "$APP_DIR/config.ini" | head -1 | sed -E 's/^port\s*=\s*//')
-PORT=${PORT:-3000}
+PORT=${PORT:-3080}
 
 # Crear entorno virtual e instalar dependencias
 echo "Instalando dependencias Python..."

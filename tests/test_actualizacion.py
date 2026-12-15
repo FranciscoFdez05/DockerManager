@@ -279,3 +279,22 @@ def test_progreso_recorta_titulos_largos(buzon):
     _en_marcha(buzon)
     _escribir(buzon, actualizacion.PROGRESO, {"paso": 1, "total": 5, "titulo": "x" * 500})
     assert len(actualizacion.estado()["progreso"]["titulo"]) == 120
+
+
+def test_progreso_indica_la_vuelta_atras(buzon):
+    _en_marcha(buzon)
+    _escribir(buzon, actualizacion.PROGRESO, {"paso": 5, "total": 5, "titulo": "Volviendo a la 1.2.0",
+                                              "volviendo": True})
+    assert actualizacion.estado()["progreso"]["volviendo"] is True
+
+
+def test_fallo_dice_en_que_paso_se_quedo(buzon):
+    _escribir(buzon, actualizacion.ESTADO, {"estado": "fallo", "codigo": 1, "solicitadaEn": "2026-11-17T10:00:00"})
+    _escribir(buzon, actualizacion.PROGRESO, {"paso": 3, "total": 5, "titulo": "Construyendo", "volviendo": False})
+    progreso = actualizacion.estado()["ultimo"]["progreso"]
+    assert progreso["paso"] == 3 and "volviendo" not in progreso
+
+
+def test_fallo_sin_progreso(buzon):
+    _escribir(buzon, actualizacion.ESTADO, {"estado": "fallo", "codigo": 1, "solicitadaEn": "2026-11-17T10:00:00"})
+    assert actualizacion.estado()["ultimo"]["progreso"] is None

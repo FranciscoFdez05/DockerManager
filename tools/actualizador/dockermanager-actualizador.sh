@@ -20,6 +20,8 @@ BUZON="data/actualizacion"
 SOLICITADA="$BUZON/solicitada.json"
 PROGRESO="$BUZON/progreso.json"
 CERROJO="$BUZON/.cerrojo"
+# Más de lo que tarda en construirse la imagen en un servidor modesto.
+MINUTOS_CERROJO=60
 
 # Texto -> cadena JSON: sin colores ANSI ni caracteres de control, con las
 # comillas y barras escapadas y los saltos de línea como \n.
@@ -34,10 +36,44 @@ json_texto() {
 # estado.json se escribe en un temporal y se renombra: la app nunca lee un JSON
 # a medio escribir.
 escribir_estado() {
-    temporal="$BUZON/estado.json.tmp"
+    # mktemp y no un nombre fijo: el contenedor también escribe en el buzón y
+    # podría dejar ahí un enlace simbólico que este «>» seguiría en el host.
+    temporal=$(mktemp "$BUZON/estado.json.tmp.XXXXXX")
+    # mktemp crea en 0600 y mv lo conserva: la app tiene que poder leerlo.
+    chmod 644 "$temporal"
     printf '{"estado":"%s","codigo":%s,"solicitadaEn":"%s","actualizadoEn":"%s","detalle":"%s"}\n' \
         "$1" "$2" "$(json_texto "$SOLICITADA_EN")" "$(date +%Y-%m-%dT%H:%M:%S)" "$(json_texto "$3")" > "$temporal"
     mv -f "$temporal" "$BUZON/estado.json"
+}
+
+# Un cerrojo es huérfano si su proceso ya no existe (apagón o SIGKILL a mitad: el
+# trap no llega a correr) o si es demasiado viejo, por si tras un reinicio otro
+# proceso reutilizó el pid. Sin esto, el botón dejaba de funcionar para siempre.
+cerrojo_huerfano() {
+    if [ -f "$CERROJO/pid" ]; then
+        pid=$(cat "$CERROJO/pid" 2>/dev/null) || return 1
+        case "$pid" in
+            ''|*[!0-9]*) return 0 ;;
+        esac
+        kill -0 "$pid" 2>/dev/null || return 0
+        [ -n "$(find "$CERROJO/pid" -mmin "+$MINUTOS_CERROJO" 2>/dev/null)" ]
+        return
+    fi
+    # Sin pid: otra pasada lo acaba de crear, o lo dejó una versión anterior de
+    # este script. Un minuto de margen distingue los dos casos.
+    [ -n "$(find "$CERROJO" -maxdepth 0 -mmin +1 2>/dev/null)" ]
+}
+
+tomar_cerrojo() {
+    if ! mkdir "$CERROJO" 2>/dev/null; then
+        cerrojo_huerfano || return 1
+        # mv es atómico: si dos pasadas lo ven huérfano, solo una se lo lleva y
+        # la otra no borra el cerrojo recién creado.
+        mv "$CERROJO" "$CERROJO.huerfano.$$" 2>/dev/null || return 1
+        rm -rf "$CERROJO.huerfano.$$"
+        mkdir "$CERROJO" 2>/dev/null || return 1
+    fi
+    echo "$$" > "$CERROJO/pid"
 }
 
 # Todo va dentro de una función y la llamada en la última línea: docker-update.sh
@@ -54,18 +90,21 @@ main() {
 
     # Cerrojo atómico con mkdir: si una actualización larga se solapa con el
     # siguiente disparo del timer, esta pasada se retira sin tocar nada.
-    mkdir "$CERROJO" 2>/dev/null || return 0
-    trap 'rmdir "$CERROJO" 2>/dev/null' EXIT
+    tomar_cerrojo || return 0
+    trap 'rm -rf "$CERROJO"' EXIT
 
     SOLICITADA_EN=$(sed -n 's/.*"solicitadaEn"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$SOLICITADA" | head -n 1)
+
+    # El progreso de una actualización anterior no puede pasar por el de esta.
+    rm -f "$PROGRESO"
+
+    # Antes de borrar la petición: entre una cosa y otra, la web vería que no
+    # hay nada pedido ni en marcha y daría la actualización por perdida.
+    escribir_estado en_marcha null ""
 
     # Se consume ANTES de actualizar: si se va la luz a mitad, al volver no se
     # relanza sola.
     rm -f "$SOLICITADA"
-    # El progreso de una actualización anterior no puede pasar por el de esta.
-    rm -f "$PROGRESO"
-
-    escribir_estado en_marcha null ""
 
     if [ ! -f docker-compose.yml ] || ! command -v docker >/dev/null 2>&1; then
         escribir_estado fallo null "No hay docker-compose.yml o docker en este host: solo se sabe actualizar un despliegue con Docker (docker-update.sh)."
@@ -74,7 +113,8 @@ main() {
 
     codigo=0
     # Ruta absoluta: docker-update.sh se reejecuta desde una copia en /tmp.
-    salida=$(DM_PROGRESO="$(pwd)/$PROGRESO" ./docker-update.sh 2>&1) || codigo=$?
+    # Con sh y no ./: un git pull puede reemplazar el script sin su permiso de ejecución.
+    salida=$(DM_PROGRESO="$(pwd)/$PROGRESO" sh ./docker-update.sh 2>&1) || codigo=$?
 
     # Es para el desplegable, no un log: bastan las últimas líneas. El log entero
     # queda en journalctl -u dockermanager-actualizador.

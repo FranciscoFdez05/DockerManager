@@ -49,11 +49,22 @@ services:
     # usuario no root las capabilities añadidas aquí no le dan nada.
     cap_add: [DAC_OVERRIDE]
     security_opt: ["no-new-privileges:true"]
-    ports:
-      # 0.0.0.0 = publicado en todas las interfaces -> accesible desde
-      # cualquier equipo de la LAN. ${PORT} lo exporta docker-up.sh a
-      # partir de [server] port en config.ini.
-      - "0.0.0.0:${PORT:-3000}:${PORT:-3000}"
+    # Espacio de PID del host: la ventana «Conexiones» lee los sockets de cada
+    # contenedor en /proc/<pid>/net/tcp (ver conexiones.py) y los del propio
+    # servidor en /proc/1/net/tcp. Ojo: la app ve también todos los procesos
+    # del host, con sus argumentos (que a veces llevan secretos). Con el socket
+    # de Docker montado ya equivalía a root, así que el riesgo añadido es poco,
+    # pero existe. Sin esta línea todo lo demás funciona y la ventana lo indica;
+    # para quitarla, pon también [registro] conexiones = false en config.ini.
+    # Con userns-remap activado en el daemon, Docker no deja arrancar un
+    # contenedor con pid: host: en ese caso hay que quitar esta línea.
+    pid: host
+    # Sin "ports": a la app solo se llega a través de Caddy (servicio de abajo),
+    # que es quien publica los puertos en el host. Publicarla también aquí
+    # sería una segunda puerta en claro para saltarse el proxy, y con
+    # TRUSTED_PROXIES=caddy nadie más que él puede firmar la IP del cliente.
+    expose:
+      - "${PORT:-3080}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - dockermanager-data:/data
@@ -66,7 +77,24 @@ services:
       - DATA_DIR=/data
       - ACTUALIZACION_DIR=/actualizacion
       # Mismo puerto dentro del contenedor que el publicado fuera.
-      - PORT=${PORT:-3000}
+      - PORT=${PORT:-3080}
+      # Puertos y LAN resueltos en el host por docker-up.sh y docker-update.sh
+      # (docker-puertos.sh): Ajustes > HTTPS, luego config.ini. Desde dentro
+      # del contenedor no se ven las IPs de la LAN, y son justo las que tiene
+      # que cubrir el certificado.
+      - HTTPS_PORT=${HTTPS_PORT:-3443}
+      - HOST_LAN_IPS=${HOST_LAN_IPS:-}
+      # API de admin del Caddy propio, dentro de la red de Compose: por donde
+      # Ajustes > HTTPS emite el certificado y enciende o apaga el HTTPS.
+      - CADDY_ADMIN_URL=http://caddy:2019
+      # Nombre de este servicio en la red de Compose: a donde reenvía Caddy.
+      - CADDY_UPSTREAM_HOST=dockermanager
+      # Toda conexión llega de Caddy: solo de él se cree X-Forwarded-For (IP
+      # real para el bloqueo por intentos) y X-Forwarded-Proto. Por nombre,
+      # porque Docker le cambia la IP al recrearlo (seguridad.ProxiesConfiables).
+      - TRUSTED_PROXIES=caddy
+      # Salida de emergencia: HTTPS_ENABLED=false en .env fuerza el proxy a HTTP.
+      - HTTPS_ENABLED=${HTTPS_ENABLED:-}
       # Generada por docker-up.sh en el .env. Mantiene viva la sesion
       # entre reinicios del contenedor.
       - SECRET_KEY=${SECRET_KEY:-}
@@ -74,5 +102,77 @@ services:
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
       - TELEGRAM_IDS_PERMITIDOS=${TELEGRAM_IDS_PERMITIDOS:-}
 
+  # ── Proxy: la puerta de entrada, con o sin HTTPS ───────────────────────────
+  # Siempre levantado y siempre es él quien publica los puertos. Con el HTTPS
+  # apagado hace de pasarela en claro; al activarlo desde Ajustes > HTTPS, la
+  # app le carga por la API de admin una configuración con `tls internal`.
+  # Misma arquitectura que httpWebServer y PorfolioManager, cada uno con su
+  # propio Caddy y su propia CA: la app carga la configuración entera con
+  # POST /load, así que un Caddy compartido perdería los sitios de los demás.
+  #
+  # Ojo: también el puerto HTTP pasa por aquí. Parar o borrar este contenedor
+  # deja la web sin acceso hasta volver a ejecutar ./docker-up.sh en el
+  # servidor. Por eso la web no deja detenerlo, pausarlo, eliminarlo ni
+  # sacarlo de su red ([docker] contenedores_protegidos en config.ini).
+  caddy:
+    container_name: dockermanager-caddy
+    # Fijada por digest además de por versión: una etiqueta se puede volver a
+    # publicar apuntando a otra imagen, un digest no.
+    image: caddy:2.11.7-alpine@sha256:eb4d35b7452d1ab6171fbdbe8d9275b2301dad6dad92115d91e19fb9b24d510f
+    restart: unless-stopped
+    depends_on:
+      - dockermanager
+    # --resume recupera la última configuración cargada por la API de admin
+    # (guardada en /config). Sin esto, reiniciar el contenedor volvería al
+    # Caddyfile de arranque y el HTTPS desaparecería hasta que la app volviese
+    # a converger.
+    command: caddy run --config /etc/caddy/Caddyfile --adapter caddyfile --resume
+    mem_limit: 256m
+    pids_limit: 100
+    # Corre como root dentro del contenedor, como en httpWebServer y
+    # PorfolioManager: la imagen oficial guarda la CA y la configuración en
+    # /data y /config, que son de root, y su binario lleva la capability de
+    # abrir puertos, incompatible con cap_drop: [ALL]. Lo que sí se impide es
+    # ganar privilegios después de arrancar.
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # HTTP, siempre en claro (también con el HTTPS activo: es el acceso de
+      # rescate si el certificado deja de valer). Sin IP de host: se publica en
+      # todas las interfaces, que es lo que permite entrar desde la LAN.
+      - "${PORT:-3080}:${PORT:-3080}"
+      # HTTPS, en su propio puerto. Antes de activarlo sirve solo una página
+      # fija con el certificado ya emitido, para comprobar cada aparato.
+      - "${HTTPS_PORT:-3443}:${HTTPS_PORT:-3443}"
+    environment:
+      - PORT=${PORT:-3080}
+      - UPSTREAM=dockermanager
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # La CA interna y los certificados emitidos. Perderlo obliga a instalar
+      # una CA nueva en todos los aparatos: docker-update.sh copia la CA a
+      # backups/caddy-pki en cada actualización.
+      - caddy-data:/data
+      # La configuración cargada en caliente, que es lo que recupera --resume.
+      # Perderla no importa: la app la reaplica al arrancar.
+      - caddy-config:/config
+    healthcheck:
+      # Por el puerto HTTP, que nunca pasa a TLS: comprueba el camino completo
+      # proxy -> aplicación. No por la API de admin, que apunta en el log cada
+      # petición y escondería los POST /load que importan.
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:$${PORT}/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
 volumes:
   dockermanager-data:
+  # Nombres fijos para que se vean tal cual en "docker volume ls". Ojo:
+  # "docker compose down -v" los borraría, y con ellos la CA (habría que
+  # reinstalarla en todos los aparatos): no lo uses, o restaura antes la copia
+  # de backups/caddy-pki.
+  caddy-data:
+    name: dockermanager-caddy-data
+  caddy-config:
+    name: dockermanager-caddy-config

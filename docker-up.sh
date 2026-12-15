@@ -6,9 +6,12 @@
 #
 # Hace tres cosas:
 #   1. Crea el .env si no existe y genera una SECRET_KEY aleatoria.
-#   2. Lee el puerto de config.ini ([server] port) -> unica fuente de verdad.
-#   3. Levanta el stack con docker compose, publicado en 0.0.0.0 para que
-#      cualquier equipo de la LAN pueda entrar por http://IP_DEL_SERVIDOR:PUERTO
+#   2. Resuelve los puertos HTTP y HTTPS (docker-puertos.sh): lo elegido en
+#      Ajustes > HTTPS y, si no, config.ini. Tambien aplica un cambio de
+#      puertos hecho desde la web.
+#   3. Levanta el stack (la app y su Caddy) con docker compose. Caddy publica
+#      los puertos en todas las interfaces para que cualquier equipo de la LAN
+#      pueda entrar por http://IP_DEL_SERVIDOR:PUERTO
 #
 # No necesita python3 en el host: solo sh, awk y docker.
 # ============================================================================
@@ -65,25 +68,14 @@ fijar_env DM_UID "$(id -u)"
 fijar_env DM_GID "$(id -g)"
 fijar_env DOCKER_GID "$(stat -c %g "$DOCKER_SOCK")"
 
-# ── 2. Puerto desde config.ini ──────────────────────────────────────────────
-# Recorre el .ini quedandose con [server] port. Ignora comentarios (; o #).
-PORT=$(awk -F= '
-    /^[[:space:]]*[;#]/  { next }
-    /^[[:space:]]*\[/    { section=$0; gsub(/[][[:space:]]/, "", section); next }
-    section == "server" && $1 ~ /^[[:space:]]*port[[:space:]]*$/ {
-        gsub(/[[:space:]]/, "", $2); print $2; exit
-    }
-' config.ini)
+# ── 2. Puertos ──────────────────────────────────────────────────────────────
+# La regla de qué puerto manda (Ajustes > HTTPS, luego config.ini) vive en un
+# solo sitio, compartido con docker-update.sh. Se resuelve más abajo, cuando
+# la imagen ya existe: lo elegido en la web se lee del volumen de datos.
+. ./docker-puertos.sh
 
-case "$PORT" in
-    ''|*[!0-9]*)
-        echo "AVISO: no pude leer [server] port de config.ini, uso 3000." >&2
-        PORT=3000
-        ;;
-esac
-
-# Se exporta para docker-compose.yml: publica el puerto y se lo pasa a la app.
-export PORT
+HOST_LAN_IPS=$(ips_de_la_lan)
+export HOST_LAN_IPS
 
 # Versión de la app (version.py): etiqueta de la imagen en docker-compose.yml.
 DOCKERMANAGER_VERSION=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' version.py | head -n 1)
@@ -95,7 +87,11 @@ export DOCKERMANAGER_VERSION
 mkdir -p data/actualizacion
 
 # ── 3. Arranque ─────────────────────────────────────────────────────────────
-docker compose up -d --build "$@"
+# Primero la imagen y después los puertos: lo elegido en Ajustes > HTTPS se lee
+# del volumen con la propia imagen (docker-puertos.sh).
+docker compose build
+resolver_puertos
+docker compose up -d "$@"
 
 # ── 4. Como entrar desde la LAN ─────────────────────────────────────────────
 LAN_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
@@ -103,8 +99,16 @@ LAN_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 [ -n "$LAN_IP" ] || LAN_IP="IP_DEL_SERVIDOR"
 
 echo
-echo "DockerManager $DOCKERMANAGER_VERSION levantado en el puerto $PORT (config.ini)."
+echo "DockerManager $DOCKERMANAGER_VERSION levantado (HTTP $PORT, HTTPS $HTTPS_PORT)."
 echo "  Local:        http://localhost:$PORT"
 echo "  Desde la LAN: http://$LAN_IP:$PORT"
+if json_https_activo "$ESTADO_TLS"; then
+    echo "  Con HTTPS:    https://$LAN_IP:$HTTPS_PORT"
+else
+    echo
+    echo "Va por HTTP sin cifrar: la contraseña y la sesión viajan en claro."
+    echo "Para cifrarlo en la LAN: Ajustes > HTTPS en la web."
+fi
 echo
-echo "Si otro equipo de la red no conecta, abre el puerto en el firewall del servidor."
+echo "Si otro equipo de la red no conecta, abre los puertos en el firewall:"
+echo "  sudo ufw allow $PORT/tcp && sudo ufw allow $HTTPS_PORT/tcp"

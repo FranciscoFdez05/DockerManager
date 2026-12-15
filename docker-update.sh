@@ -72,6 +72,14 @@ version_del_codigo() {
     sed -n 's/^__version__ = "\(.*\)"/\1/p' version.py 2>/dev/null | head -n 1
 }
 
+# Versión de la imagen del contenedor en marcha. Tras una actualización fallida
+# con vuelta atrás, version.py ya es la nueva: fiarse de él al reintentar daría
+# por «anterior» la que no arrancó y no habría a dónde volver.
+version_en_marcha() {
+    docker inspect -f '{{.Config.Image}}' "$SERVICIO" 2>/dev/null \
+        | sed -n "s/^${IMAGEN}:\([0-9][0-9.]*\)\$/\1/p"
+}
+
 aviso()  { printf '\n\033[33m%s\033[0m\n' "$*"; }
 error()  { printf '\n\033[31m%s\033[0m\n' "$*" >&2; }
 paso()   { printf '\n\033[36m── %s\033[0m\n' "$*"; }
@@ -81,12 +89,18 @@ paso()   { printf '\n\033[36m── %s\033[0m\n' "$*"; }
 # escribe nada. Temporal + rename para que la app no lea un JSON a medias, y
 # nunca hace fallar la actualización: es informativo.
 PASOS_TOTAL=5
+# $1 paso, $2 título, $3 «true» si se está volviendo a la versión anterior.
 progreso() {
     [ -n "$DM_PROGRESO" ] || return 0
     titulo=$(printf '%s' "$2" | tr -d '"\\\000-\037')
-    { printf '{"paso":%s,"total":%s,"titulo":"%s","actualizadoEn":"%s"}\n' \
-        "$1" "$PASOS_TOTAL" "$titulo" "$(date +%Y-%m-%dT%H:%M:%S)" > "$DM_PROGRESO.tmp" \
-        && mv -f "$DM_PROGRESO.tmp" "$DM_PROGRESO"; } 2>/dev/null || true
+    # mktemp y no un nombre fijo: el contenedor también escribe en el buzón y
+    # podría dejar ahí un enlace simbólico que este «>» seguiría en el host.
+    temporal=$(mktemp "$DM_PROGRESO.tmp.XXXXXX" 2>/dev/null) || return 0
+    # mktemp crea en 0600 y mv lo conserva: la app tiene que poder leerlo.
+    { chmod 644 "$temporal" \
+        && printf '{"paso":%s,"total":%s,"titulo":"%s","volviendo":%s,"actualizadoEn":"%s"}\n' \
+            "$1" "$PASOS_TOTAL" "$titulo" "${3:-false}" "$(date +%Y-%m-%dT%H:%M:%S)" > "$temporal" \
+        && mv -f "$temporal" "$DM_PROGRESO"; } 2>/dev/null || rm -f "$temporal" 2>/dev/null || true
 }
 
 # ── 1. Comprobaciones previas ─────────────────────────────────────────────────
@@ -126,7 +140,8 @@ FIN
     fi
 fi
 
-VERSION_ANTERIOR=$(version_del_codigo)
+VERSION_ANTERIOR=$(version_en_marcha)
+[ -n "$VERSION_ANTERIOR" ] || VERSION_ANTERIOR=$(version_del_codigo)
 [ -n "$VERSION_ANTERIOR" ] || VERSION_ANTERIOR="desconocida"
 echo "Versión instalada: $VERSION_ANTERIOR"
 
@@ -150,22 +165,13 @@ else
     fi
 fi
 
-# ── 3. Puerto ─────────────────────────────────────────────────────────────────
-# Misma fuente que docker-up.sh: [server] port de config.ini.
-PORT=$(awk -F= '
-    /^[[:space:]]*[;#]/  { next }
-    /^[[:space:]]*\[/    { section=$0; gsub(/[][[:space:]]/, "", section); next }
-    section == "server" && $1 ~ /^[[:space:]]*port[[:space:]]*$/ {
-        gsub(/[[:space:]]/, "", $2); print $2; exit
-    }
-' config.ini)
-case "$PORT" in
-    ''|*[!0-9]*)
-        aviso "No pude leer [server] port de config.ini, uso 3000."
-        PORT=3000
-        ;;
-esac
-export PORT
+# ── 3. Puertos ────────────────────────────────────────────────────────────────
+# Misma regla que docker-up.sh (Ajustes > HTTPS, luego config.ini), cargada del
+# fichero ya actualizado por el pull. Se resuelve tras construir la imagen: lo
+# elegido en la web se lee del volumen con ella.
+. ./docker-puertos.sh
+HOST_LAN_IPS=$(ips_de_la_lan)
+export HOST_LAN_IPS
 
 # Si falta la SECRET_KEY (un .env antiguo), se avisa: sin ella, cada reinicio
 # cierra las sesiones abiertas. docker-up.sh sabe generarla.
@@ -208,10 +214,35 @@ mkdir -p data/actualizacion
 paso "Construyendo la imagen $DOCKERMANAGER_VERSION"
 progreso 3 "Construyendo la imagen $DOCKERMANAGER_VERSION"
 docker compose build
+resolver_puertos
+echo "Puertos: HTTP ${PORT}, HTTPS ${HTTPS_PORT}."
+
+# La CA de Caddy (raíz e intermedia, con sus claves). Perderla obliga a
+# instalar una CA nueva en todos los aparatos: esta copia es la red de
+# seguridad. Si el proxy aún no existe (actualización desde una versión sin
+# él) no hay nada que copiar.
+if docker compose exec -T caddy test -d /data/caddy/pki/authorities/local 2>/dev/null; then
+    mkdir -p backups
+    # A un temporal primero: si la copia falla, la anterior sigue intacta.
+    rm -rf backups/caddy-pki.nueva
+    if docker compose cp "caddy:/data/caddy/pki/authorities/local" backups/caddy-pki.nueva >/dev/null 2>&1; then
+        rm -rf backups/caddy-pki
+        mv backups/caddy-pki.nueva backups/caddy-pki
+        chmod -R go-rwx backups/caddy-pki 2>/dev/null || true
+        echo "CA de Caddy copiada a backups/caddy-pki (incluye su clave privada:"
+        echo "  guárdala como guardarías una contraseña)."
+    else
+        aviso "No se pudo copiar la CA de Caddy a backups/caddy-pki; se sigue igualmente."
+    fi
+fi
 
 paso "Levantando"
 progreso 4 "Reiniciando con la versión nueva"
-docker compose up -d
+# Un fallo aquí no puede cortar el script (set -e): quien decide es la
+# comprobación de abajo, y si la versión no responde hay que llegar a la vuelta
+# atrás.
+up_fallido=0
+docker compose up -d || up_fallido=1
 
 # ── 5. Comprobar que arranca de verdad ────────────────────────────────────────
 # /api/health devuelve 503 si la app no consigue hablar con Docker, así que
@@ -224,14 +255,25 @@ progreso 5 "Comprobando que la versión nueva responde"
 salud() {
     docker compose exec -T "$SERVICIO" python -c \
 "import os,sys,urllib.request
-r = urllib.request.urlopen('http://localhost:%s/api/health' % os.environ.get('PORT', '3000'), timeout=3)
+r = urllib.request.urlopen('http://localhost:%s/api/health' % os.environ.get('PORT', '3080'), timeout=3)
 sys.stdout.write(r.read().decode())" 2>/dev/null
+}
+
+# Tiene que responder la versión nueva: si «up» falló antes de recrear el
+# contenedor, quien contesta es la anterior y no hay nada actualizado.
+salud_nueva() {
+    respuesta=$(salud) || return 1
+    [ "$VERSION_NUEVA" != "desconocida" ] || return 0
+    case "$respuesta" in
+        *"\"version\":\"$VERSION_NUEVA\""*) return 0 ;;
+    esac
+    return 1
 }
 
 sano=0
 i=0
 while [ "$i" -lt "$ESPERA_SALUD" ]; do
-    if salud >/dev/null 2>&1; then
+    if salud_nueva; then
         sano=1
         break
     fi
@@ -242,13 +284,38 @@ done
 printf '\n'
 
 if [ "$sano" -eq 1 ]; then
+    # La app responde, pero «up» falló en otro servicio (Caddy): otro intento.
+    if [ "$up_fallido" -eq 1 ]; then
+        docker compose up -d || aviso "La app responde, pero algún servicio no ha arrancado. Mira: docker compose ps"
+    fi
     LAN_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
     [ -n "$LAN_IP" ] || LAN_IP=$(ip route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')
     [ -n "$LAN_IP" ] || LAN_IP="IP_DEL_SERVIDOR"
     paso "Actualización correcta"
     salud || true
-    printf '\n\nDockerManager %s en marcha en el puerto %s.\n' "$VERSION_NUEVA" "$PORT"
+    # La app responde; ahora el camino completo, por el puerto HTTP de Caddy
+    # (siempre en claro). Si falla es el proxy, no la versión nueva: se avisa
+    # sin volver atrás. Desde dentro de Caddy, que trae wget, para no depender
+    # de curl en el host ni del firewall.
+    proxy_ok=0
+    i=0
+    while [ "$i" -lt 15 ]; do
+        if docker compose exec -T caddy wget -q -O /dev/null -T 3 \
+            "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+            proxy_ok=1
+            break
+        fi
+        i=$((i + 1))
+        sleep 1
+    done
+    if [ "$proxy_ok" -eq 0 ]; then
+        aviso "La app responde, pero no a través de Caddy. Mira: docker compose logs caddy"
+    fi
+    printf '\n\nDockerManager %s en marcha (HTTP %s, HTTPS %s).\n' "$VERSION_NUEVA" "$PORT" "$HTTPS_PORT"
     printf '  Local:        http://localhost:%s\n  Desde la LAN: http://%s:%s\n' "$PORT" "$LAN_IP" "$PORT"
+    if json_https_activo "$ESTADO_TLS"; then
+        printf '  Con HTTPS:    https://%s:%s\n' "$LAN_IP" "$HTTPS_PORT"
+    fi
     exit 0
 fi
 
@@ -263,10 +330,13 @@ if [ "$VERSION_ANTERIOR" != "desconocida" ] \
    && [ "$VERSION_ANTERIOR" != "$VERSION_NUEVA" ] \
    && docker image inspect "${IMAGEN}:${VERSION_ANTERIOR}" >/dev/null 2>&1; then
     paso "Levantando de nuevo la $VERSION_ANTERIOR"
-    progreso 5 "Volviendo a la $VERSION_ANTERIOR"
-    DOCKERMANAGER_VERSION="$VERSION_ANTERIOR" docker compose up -d --no-build
-    aviso "Se ha vuelto a la $VERSION_ANTERIOR. El código del repositorio SÍ está actualizado:
+    progreso 5 "Volviendo a la $VERSION_ANTERIOR" true
+    if DOCKERMANAGER_VERSION="$VERSION_ANTERIOR" docker compose up -d --no-build; then
+        aviso "Se ha vuelto a la $VERSION_ANTERIOR. El código del repositorio SÍ está actualizado:
 para dejarlo también como estaba, ejecuta  git checkout v${VERSION_ANTERIOR}"
+    else
+        error "La $VERSION_ANTERIOR tampoco ha arrancado del todo. Mira: docker compose ps"
+    fi
 else
     error "No hay una imagen anterior etiquetada distinta de la nueva; no se puede volver sola."
 fi

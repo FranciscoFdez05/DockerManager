@@ -71,7 +71,7 @@ Type=oneshot
 User=${USUARIO}
 Group=${GRUPO}
 WorkingDirectory=${RUTA}
-ExecStart=${SCRIPT}
+ExecStart=/bin/sh "${SCRIPT}"
 FIN
 
 tee "$UNIDAD_TIMER" >/dev/null <<FIN

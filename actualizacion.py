@@ -360,7 +360,8 @@ def _leer_progreso() -> dict | None:
 
     Returns:
         {"paso", "total", "titulo", "actualizadoEn"} o None si no hay progreso
-        o el fichero no tiene la forma esperada.
+        o el fichero no tiene la forma esperada. Lleva además "volviendo": True
+        si la versión nueva no arrancó y se está levantando la anterior.
     """
     datos = _leer_json(PROGRESO)
     if not datos:
@@ -370,7 +371,10 @@ def _leer_progreso() -> dict | None:
         return None
     if total < 1 or not 1 <= paso <= total:
         return None
-    return {"paso": paso, "total": total, "titulo": titulo[:120], "actualizadoEn": datos.get("actualizadoEn")}
+    progreso = {"paso": paso, "total": total, "titulo": titulo[:120], "actualizadoEn": datos.get("actualizadoEn")}
+    if datos.get("volviendo") is True:
+        progreso["volviendo"] = True
+    return progreso
 
 
 def estado() -> dict:
@@ -399,6 +403,10 @@ def estado() -> dict:
             "actualizadoEn": estado_vigilante.get("actualizadoEn"),
             "detalle": estado_vigilante.get("detalle", ""),
         }
+        if ultimo["estado"] == "fallo":
+            # En qué paso se quedó. La web no siempre llega a verlo en directo:
+            # durante el reinicio y la vuelta atrás la app no responde.
+            ultimo["progreso"] = _leer_progreso()
 
     return {
         "version": __version__,

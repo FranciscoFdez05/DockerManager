@@ -3,10 +3,33 @@
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 `docker-update.sh` imprime la primera sección al actualizar.
 
-## [Sin publicar]
+## [1.3.0] - 2026-12-15
 
 ### Añadido
 - Barra de progreso y lista de pasos al actualizar desde la web, en el desplegable de la versión y en la ventana **Actualizar DockerManager**: comprobar, descargar, construir la imagen, reiniciar y comprobar que responde. Si falla, marca en qué paso. `docker-update.sh` escribe el paso en curso en `data/actualizacion/progreso.json` solo cuando lo lanza el vigilante (`DM_PROGRESO`); a mano no cambia nada. `GET /api/actualizacion` lo devuelve en `progreso` mientras dura.
+- HTTPS en la red local con un Caddy propio (`dockermanager-caddy`), con la misma arquitectura que httpWebServer y PorfolioManager. Se gestiona desde **Ajustes › HTTPS** sin reiniciar nada: emitir el certificado con la CA interna de Caddy (`tls internal`), descargar la CA en `/ca.crt` (pública, sin sesión), comprobar cada aparato con una página de prueba, activar y desactivar, diagnóstico paso a paso con handshakes reales y elegir los puertos. Caddy renueva el certificado solo. La app lo reconfigura por la API de admin (`caddy:2019`, solo en la red de Compose) y reaplica el estado guardado al arrancar (`tls.py`). Endpoints bajo `/api/ajustes/https`.
+- `[security] trusted_proxies` admite nombres de host, que se resuelven cada 30 s (`seguridad.ProxiesConfiables`). En Docker, `TRUSTED_PROXIES=caddy`: la IP real del cliente sale del `X-Forwarded-For` de Caddy y de nadie más.
+- `HTTPS_ENABLED=false` en `.env` como salida de emergencia: el proxy sirve solo en claro.
+- Contenedores protegidos (`[docker] contenedores_protegidos`, por defecto `dockermanager-caddy`): la web no deja detenerlos, pausarlos, eliminarlos ni desconectarlos de sus redes, y no ofrece esos botones (`409` en la API). Reiniciarlos sí. Detener su stack entero los salta. Sin esto, parar el proxy desde la propia web dejaba la web sin acceso.
+- `docker-update.sh` copia la CA de Caddy a `backups/caddy-pki` antes de cada actualización y comprueba que la app responde también a través de Caddy.
+- Ventana **Conexiones**: qué IPs se conectan a cada contenedor y al propio servidor, a qué contenedores se conecta cada IP y quién ha usado el panel. Las conexiones TCP se muestrean cada 15 s desde `/proc/<pid>/net/tcp` (`conexiones.py`), separadas en entrantes y salientes y con el nombre del contenedor cuando la IP es de otro. Cada petición al panel y cada WebSocket se registra con su IP, ruta, contenedor y código, incluidos los logins fallidos (`auditoria.py`). Todo se guarda en `data/registro.db` (SQLite, `registro.py`) y se borra a los 30 días sin verse, con un tope de filas por tabla (`max_filas`) para que una inundación de peticiones no llene el disco. Nueva sección `[registro]` en `config.ini`. Endpoints `GET /api/conexiones` y `GET /api/auditoria`.
+- La ventana **Actualizar DockerManager** muestra el tiempo de cada paso, el porcentaje y la espera al vigilante, se puede cerrar y reabrir a mitad (**Ver cómo va**) y al acabar ofrece **Recargar** o, si falló, **Reintentar** con la salida del script. Si la versión nueva no arranca, la vuelta a la anterior sale como un paso más. `GET /api/actualizacion` devuelve `progreso.volviendo` y, tras un fallo, `ultimo.progreso`.
+- Ventana **Actividad**: lo que pasa en el servidor en tiempo real, con refresco cada 3 s y botón de pausa. **Resumen** (CPU, RAM, carga, red y mayores consumidores), **Procesos** (todos los del host, con su contenedor, CPU, RAM, hilos y antigüedad), **Conexiones** (cada conexión TCP abierta, con su estado y si el otro extremo está en la red local, en Internet o en Docker) y **Tráfico** (IPs con más conexiones hacia y desde el servidor, y velocidad de red por contenedor y por interfaz). Se lee de `/proc` sin privilegios nuevos (`procesos.py`, `trafico.py`, `ritmos.py`). Los argumentos de los procesos no se envían salvo con `[actividad] mostrar_argumentos = true`, porque pueden llevar contraseñas. Endpoints `GET /api/actividad/procesos` y `GET /api/actividad/red`.
+
+### Cambiado
+- **El puerto HTTP de fábrica pasa de 3000 a 3080**, y el HTTPS va en el **3443**. El HTTP sigue siempre en claro, también con el HTTPS activo, como acceso de rescate. Si habías cambiado `[server] port` en `config.ini`, se respeta. **Al actualizar desde la web**, la pestaña abierta en el puerto 3000 se queda en «Reiniciando»: espera un par de minutos y entra por `http://<ip>:3080`. Abre antes el 3080 y el 3443 en el firewall y comprueba que no los usa otro servicio.
+- **Comprobar versiones** abre la ventana de actualización con el resultado y las novedades, en vez de un mensaje en el desplegable. Las versiones intermedias salen plegadas.
+- Al terminar de actualizar la página ya no se recarga sola.
+- El servicio `dockermanager` usa `pid: host` para poder leer las conexiones de los demás contenedores. La app ve los procesos del host; sin esa línea todo lo demás sigue funcionando y la ventana Conexiones explica por qué no hay muestreo.
+- Los puertos los publica Caddy; la app ya no publica ninguno (`expose`). Se resuelven en `docker-puertos.sh`, compartido por `docker-up.sh` y `docker-update.sh`: lo elegido en **Ajustes › HTTPS** y, si no, `config.ini`. `PORT` en el `.env` ya no se usa.
+- La cookie de sesión por HTTPS se llama `dm_session_https` y lleva `Secure`; por HTTP sigue siendo `dm_session`. Con un solo nombre, la cookie `Secure` impediría guardar la de HTTP (las cookies no distinguen puertos) y el login por el puerto de rescate entraría en bucle.
+
+### Corregido
+- El vigilante dejaba de funcionar cuando un `git pull` reemplazaba sus scripts, porque en git no tenían permiso de ejecución. Ahora lo tienen y además se lanzan con `sh`. Si ya tenías el vigilante, vuelve a ejecutar `sudo ./tools/actualizador/instalar-vigilante.sh` una vez.
+- Un apagón a mitad de una actualización dejaba el cerrojo puesto y el botón sin efecto para siempre. El cerrojo guarda ahora su pid y se recupera si quedó huérfano.
+- Si fallaba `docker compose up`, `docker-update.sh` terminaba sin volver a la versión anterior. Ahora vuelve, y solo da por buena la actualización si quien responde es la versión nueva.
+- Reintentar tras una actualización fallida no podía volver atrás: tomaba como anterior la versión del código, ya actualizado, y no la del contenedor en marcha.
+- Los temporales del buzón de actualizaciones tenían nombre fijo y el contenedor podía plantar ahí un enlace simbólico que el host seguiría al escribir. Ahora se crean con `mktemp`.
 
 ## [1.2.0] - 2026-11-17
 
