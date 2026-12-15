@@ -274,6 +274,7 @@ tbody tr.group-row, tbody tr.group-row:hover { background: var(--surface2); }
 .health { padding-left: 14px; }
 .health-unhealthy { color: var(--red); }
 .health-starting { color: var(--yellow); }
+.faults-btn { margin: 4px 0 0 14px; }
 
 /* ── Tables ───────────────────────────────── */
 .table-wrapper {
@@ -390,7 +391,7 @@ th.col-actions, td.col-actions { width: 110px; white-space: nowrap; }
   font-family: var(--font-mono);
   white-space: nowrap;
 }
-.mini-stats b { min-width: 46px; font-weight: 500; color: var(--text); }
+.mini-stats b { min-width: 54px; font-weight: 500; color: var(--text); }
 
 /* ── Status badge header ──────────────────── */
 .status-badge {
@@ -482,6 +483,12 @@ th.col-actions, td.col-actions { width: 110px; white-space: nowrap; }
 }
 .log-output::-webkit-scrollbar { width: 6px; }
 .log-output::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+/* ── Fallos modal ─────────────────────────── */
+.faults-title { flex-shrink: 0; padding: 10px 18px; font-size: 13px; font-weight: 600; }
+.faults-title .dim { margin-left: 6px; font-weight: 400; }
+/* Alto según su contenido: el resto de la ventana es para los logs. */
+.faults-health { flex: 0 1 auto; max-height: 35%; }
 
 /* ── Stats modal ──────────────────────────── */
 .stats-body { padding: 20px; display: flex; flex-direction: column; gap: 14px; }
@@ -1003,6 +1010,56 @@ th.col-actions, td.col-actions { width: 110px; white-space: nowrap; }
 .conn-table td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conn-ok { color: var(--green); }
 .conn-bad { color: var(--red); }
+
+/* ── Mapa de conexiones ───────────────────── */
+.map-layout { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 14px; }
+.map-stage { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.map-bar { display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.map-where { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; color: var(--text-strong); }
+.map-svg {
+  display: block; width: 100%; height: clamp(420px, calc(100vh - 300px), 900px);
+  background: var(--bg-deep); cursor: grab; touch-action: none; user-select: none;
+}
+.map-svg.dragging { cursor: grabbing; }
+.map-edge { fill: none; stroke-width: 1.5; transition: opacity .15s; }
+.map-edge.spoke { stroke: var(--border); stroke-dasharray: 3 5; }
+.map-edge.talk, .map-edge.out { stroke: var(--accent); opacity: .65; }
+.map-edge.in { stroke: var(--green); opacity: .65; }
+.map-svg.hovering .map-edge { opacity: .15; }
+.map-svg.hovering .map-edge.lit { opacity: 1; }
+.map-arrow.talk, .map-arrow.out { fill: var(--accent); }
+.map-arrow.in { fill: var(--green); }
+.map-title { font-size: 12px; font-weight: 600; }
+.map-title.in, .map-dir.in { fill: var(--green); color: var(--green); }
+.map-title.out, .map-dir.out { fill: var(--accent); color: var(--accent); }
+.map-node { cursor: pointer; outline: none; }
+.map-node circle { fill: var(--surface2); stroke: var(--border-hover); stroke-width: 1.5; }
+.map-node use { fill: none; stroke: var(--text-strong); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+/* El contorno del color del fondo separa el texto de las líneas que lo cruzan. */
+.map-node text { fill: var(--text); font-size: 13px; stroke: var(--bg-deep); stroke-width: 4px; paint-order: stroke; }
+.map-node .map-sub { fill: var(--dim); font-size: 11px; }
+.map-node.center circle { fill: var(--primary); stroke: var(--primary-hover); }
+.map-node.center text:not(.map-sub) { fill: var(--text-strong); font-weight: 600; }
+.map-node.off circle, .map-node.more circle { stroke-dasharray: 3 3; }
+.map-node.off use, .map-node.off text { opacity: .6; }
+.map-node:hover circle, .map-node:focus-visible circle { stroke: var(--text-strong); stroke-width: 2.5; }
+/* height 0 + min-height 100%: la lista larga se desplaza y no estira el mapa. */
+.map-panel { height: 0; min-height: 100%; overflow-y: auto; font-size: 13px; }
+.map-panel p { margin-bottom: 10px; }
+.map-panel .map-name { margin-bottom: 2px; font-size: 15px; text-transform: none; letter-spacing: 0; color: var(--text-strong); overflow-wrap: anywhere; }
+.map-facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin-bottom: 12px; }
+.map-facts dt { color: var(--dim); }
+.map-facts dd { text-align: right; font-variant-numeric: tabular-nums; }
+.map-table { width: 100%; min-width: 0; table-layout: auto; }
+.map-table td, .map-table th { padding: 6px 4px; white-space: normal; }
+.map-table td .dim { display: block; font-size: 11.5px; }
+.map-dir { margin-right: 6px; font-size: 12px; }
+.map-jump { padding: 0; border: none; background: none; color: var(--text-strong); font: inherit; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.map-jump:hover { background: none; text-decoration: underline; }
+@media (max-width: 1100px) {
+  .map-layout { grid-template-columns: minmax(0, 1fr); }
+  .map-panel { height: auto; min-height: 0; max-height: 480px; }
+}
 
 /* ── Actividad ────────────────────────────── */
 .act-list-grid { margin-top: 12px; }

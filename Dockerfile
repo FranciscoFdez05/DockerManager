@@ -12,7 +12,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py config.py version.py actualizacion.py limpieza.py servidor.py telegrama.py avisos.py configTelegram.py ajustes.py seguridad.py tls.py clienteDocker.py registro.py conexiones.py auditoria.py tareas.py ritmos.py procesos.py trafico.py config.ini ./
+COPY main.py config.py version.py actualizacion.py limpieza.py servidor.py telegrama.py avisos.py configTelegram.py ajustes.py seguridad.py tls.py clienteDocker.py registro.py conexiones.py auditoria.py tareas.py ritmos.py procesos.py trafico.py fallos.py config.ini ./
 COPY static/ ./static/
 
 # Usuario sin privilegios por defecto. docker-compose.yml lo sustituye por el

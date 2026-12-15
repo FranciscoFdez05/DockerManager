@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.4.2-blue" alt="Versión"></a>
+  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.5.0-blue" alt="Versión"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -30,6 +30,7 @@ Interfaz web **autoalojada** para gestionar Docker desde el navegador. Construid
 - Estado del healthcheck y filtro por estado
 - Crear contenedores desde la UI: imagen, nombre, comando, política de reinicio, puertos, variables de entorno, volúmenes y red
 - Streaming de logs en tiempo real con desplazamiento automático, limpiar y descargar como `.log`
+- Botón **Ver fallos** en los contenedores con fallos: comprobaciones de salud fallidas con su salida y solo las líneas de error (con sus trazas) de las últimas 5000 líneas de log
 - Terminal interactiva (xterm.js) con detección automática de `bash`/`sh` y redimensionado dinámico
 - Modal de estadísticas en vivo: CPU%, RAM%, I/O de red y gráfico deslizante de 60 puntos (Chart.js)
 - Modal de inspección: interfaces de red, montajes, entorno, política de reinicio y límites de recursos
@@ -70,7 +71,8 @@ Interfaz web **autoalojada** para gestionar Docker desde el navegador. Construid
 - Comparación de credenciales en tiempo constante con `secrets.compare_digest()`
 
 ### Conexiones y registro de actividad
-- Vista **Conexiones** con tres pestañas: **Por contenedor** (qué IPs se conectan a cada contenedor), **Por IP** (a qué contenedores se conecta cada IP) y **Panel** (quién ha usado DockerManager y qué ha hecho)
+- Vista **Conexiones** con cuatro pestañas: **Mapa** (grafo interactivo, ver abajo), **Por contenedor** (qué IPs se conectan a cada contenedor), **Por IP** (a qué contenedores se conecta cada IP) y **Panel** (quién ha usado DockerManager y qué ha hecho)
+- **Mapa**: el servidor en el centro, sus contenedores alrededor y líneas entre los que se hablan. Al pulsar un contenedor pasa al centro: a la izquierda, lo que recibe; a la derecha, lo que hace, agrupado en Internet, red local y contenedores. Los grupos se despliegan en IPs y, al pulsar una IP, pasa al centro con todos los contenedores con los que ha hablado. El panel lateral detalla puertos, fechas y muestras. Zoom con la rueda, arrastrar para mover y manejo con teclado
 - Cada pocos segundos (15 por defecto) la app lee los sockets TCP de cada contenedor en marcha (`/proc/<pid>/net/tcp` y `tcp6`) y los del propio servidor (SSH y demás servicios fuera de contenedores). Cada conexión se clasifica como entrante (a un puerto en escucha) o saliente, y las IPs que son de otro contenedor aparecen con su nombre
 - Cada petición al panel queda registrada con la IP de origen, la ruta, el contenedor afectado y el código HTTP, incluidos los logins fallidos y las peticiones rechazadas por falta de sesión. Los cambios (arrancar, parar, borrar...), las terminales y los logs en vivo se guardan además uno a uno con fecha y duración
 - Se guarda en SQLite (`registro.db` en el volumen de datos), agregado para que el sondeo de la interfaz no acumule filas. Lo que lleva 30 días sin verse se borra (las IPs son datos personales) y cada tabla tiene un tope de 200.000 filas. Las peticiones que no llegan a una ruta conocida (sin sesión, 404) se agrupan como `/api/*`, así que inventar URLs no crea filas nuevas
@@ -234,7 +236,7 @@ Caddy corre como root dentro de su contenedor, como en los otros dos proyectos. 
 ./docker-update.sh
 ```
 
-**Desde la web** — pulsa la versión de la cabecera (`v1.4.2`) y se abre el desplegable de
+**Desde la web** — pulsa la versión de la cabecera (`v1.5.0`) y se abre el desplegable de
 actualización: versión instalada y última publicada (leída del `version.py` de la rama en
 GitHub), **Comprobar versiones** y **Actualizar ahora**. Si hay versión nueva, la versión lleva
 un punto ámbar. Los dos botones abren la ventana de actualización, con las dos versiones y las
@@ -314,6 +316,7 @@ DockerManager/
 ├── conexiones.py        # Lee los sockets TCP de cada contenedor en /proc
 ├── procesos.py          # Procesos del host: CPU, memoria y contenedor
 ├── trafico.py           # Conexiones abiertas, IPs más activas y velocidad de red
+├── fallos.py            # Comprobaciones de salud fallidas y errores de los logs
 ├── ritmos.py            # Velocidades a partir de contadores del kernel
 ├── registro.py          # Registro de actividad en SQLite (conexiones, peticiones, acciones)
 ├── auditoria.py         # Middleware ASGI que registra cada petición y WebSocket
@@ -327,6 +330,7 @@ DockerManager/
     ├── index.html
     ├── style.css
     ├── app.js
+    ├── mapa.js          # Mapa de conexiones (grafo SVG)
     ├── favicon.svg
     └── manifest.json
 ```
@@ -357,8 +361,9 @@ DockerManager/
 | `DELETE` | `/api/containers/{id}` | Eliminar |
 | `GET` | `/api/containers/{id}/inspect` | Inspección completa |
 | `GET` | `/api/containers/{id}/processes` | Lista de procesos (top) |
-| `GET` | `/api/containers/{id}/stats_once` | Estadísticas puntuales |
+| `GET` | `/api/containers/{id}/stats_once` | Estadísticas puntuales (CPU y memoria a `null` si no hay medición) |
 | `GET` | `/api/containers/{id}/logs/download` | Descargar logs |
+| `GET` | `/api/containers/{id}/fallos` | Solo comprobaciones de salud fallidas y errores de los logs |
 | `POST` | `/api/containers/{id}/networks/connect` | Conectar a red |
 | `POST` | `/api/containers/{id}/networks/disconnect` | Desconectar de red |
 
@@ -392,7 +397,7 @@ DockerManager/
 
 | Método | Ruta | Descripción |
 |---|---|---|
-| `GET` | `/api/conexiones` | Conexiones vistas en cada contenedor (`?contenedor=`, `?ip=`, `?direccion=entrante\|saliente`, `?limite=`). `activo`/`motivo` indican si el muestreo está en marcha |
+| `GET` | `/api/conexiones` | Conexiones vistas en cada contenedor (`?contenedor=`, `?ip=`, `?direccion=entrante\|saliente`, `?limite=`). `activo`/`motivo` indican si el muestreo está en marcha. Cada fila incluye `ambito` (`lan`, `internet` o `docker`). |
 | `GET` | `/api/auditoria` | Peticiones al panel agregadas (`peticiones`) y acciones individuales (`acciones`). Filtros: `?ip=`, `?contenedor=`, `?limite=` |
 
 #### Actividad

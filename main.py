@@ -36,6 +36,7 @@ import auditoria
 import tareas
 import procesos
 import trafico
+import fallos
 import logging
 import sqlite3
 import time
@@ -779,7 +780,7 @@ def container_stats_once(container_id: str):
     client = get_docker()
     c = get_container(client, container_id)
     if c.status != "running":
-        return {"cpu_pct": 0, "mem_usage": 0, "mem_limit": 0, "mem_pct": 0, "net_rx": 0, "net_tx": 0}
+        return _parse_stats({})
     try:
         return _parse_stats(c.stats(stream=False))
     except Exception as e:
@@ -799,6 +800,27 @@ def download_logs(container_id: str):
         )
     except Exception as e:
         raise HTTPException(500, str(e))
+
+
+@app.get("/api/containers/{container_id}/fallos")
+def container_fallos(container_id: str) -> dict:
+    """Comprobaciones de salud fallidas y errores de los logs de un contenedor.
+
+    Args:
+        container_id: Id o nombre del contenedor.
+
+    Returns:
+        ``salud`` (ver ``fallos.leerSalud``) y ``logs`` (ver ``fallos.leerLogs``).
+
+    Raises:
+        HTTPException: 404 si el contenedor no existe; 500 si Docker no puede leer los logs.
+    """
+    client = get_docker()
+    contenedor = get_container(client, container_id)
+    try:
+        return {"salud": fallos.leerSalud(contenedor.attrs), "logs": fallos.leerLogs(contenedor)}
+    except Exception as error:
+        raise HTTPException(500, str(error))
 
 
 @app.post("/api/containers/{container_id}/networks/connect")
@@ -835,22 +857,53 @@ def network_disconnect(container_id: str, body: dict):
         raise HTTPException(500, str(e))
 
 
+def _cpu_pct(s: dict) -> float | None:
+    """Porcentaje de CPU de una muestra de `docker stats`.
+
+    Args:
+        s: Muestra tal y como la devuelve la API de Docker.
+
+    Returns:
+        El porcentaje, o None si la muestra no permite calcularlo. Un 0.0 es
+        siempre una medición real: el contenedor está en reposo.
+    """
+    cpu, precpu = s.get("cpu_stats") or {}, s.get("precpu_stats") or {}
+    # Docker omite system_cpu_usage en la primera muestra de un stream y con el
+    # contenedor parado: no hay lectura anterior con la que comparar.
+    if not cpu.get("system_cpu_usage") or not precpu.get("system_cpu_usage"):
+        return None
+    cpu_delta = cpu["cpu_usage"]["total_usage"] - precpu["cpu_usage"]["total_usage"]
+    sys_delta = cpu["system_cpu_usage"] - precpu["system_cpu_usage"]
+    # El contador del contenedor vuelve a cero al reiniciarlo.
+    if sys_delta <= 0 or cpu_delta < 0:
+        return None
+    num_cpus = cpu.get("online_cpus") or len(cpu["cpu_usage"].get("percpu_usage") or [1])
+    return round(cpu_delta / sys_delta * num_cpus * 100.0, 2)
+
+
 def _parse_stats(s: dict) -> dict:
-    cpu_delta = s["cpu_stats"]["cpu_usage"]["total_usage"] - s["precpu_stats"]["cpu_usage"]["total_usage"]
-    sys_delta = s["cpu_stats"].get("system_cpu_usage", 0) - s["precpu_stats"].get("system_cpu_usage", 0)
-    num_cpus  = s["cpu_stats"].get("online_cpus") or len(s["cpu_stats"]["cpu_usage"].get("percpu_usage", [1]))
-    cpu_pct   = (cpu_delta / sys_delta * num_cpus * 100.0) if sys_delta > 0 else 0.0
-    mem       = s.get("memory_stats", {})
-    mem_usage = mem.get("usage", 0) - mem.get("stats", {}).get("cache", 0)
-    mem_limit = mem.get("limit", 1)
+    """Resume una muestra de `docker stats` para la web.
+
+    Args:
+        s: Muestra de la API de Docker; vacía si el contenedor no está en marcha.
+
+    Returns:
+        CPU, memoria y red. Las métricas de CPU y memoria sin medición van a
+        None, para que la web conserve el último valor en vez de mostrar un cero.
+    """
+    mem       = s.get("memory_stats") or {}
+    mem_usage = mem_limit = mem_pct = None
+    if "usage" in mem:
+        mem_usage = mem["usage"] - mem.get("stats", {}).get("cache", 0)
+        mem_limit = mem.get("limit", 1)
+        mem_pct   = round((mem_usage / mem_limit * 100) if mem_limit else 0, 2)
     net_rx, net_tx = 0, 0
     for iface in (s.get("networks") or {}).values():
         net_rx += iface.get("rx_bytes", 0)
         net_tx += iface.get("tx_bytes", 0)
     return {
-        "cpu_pct": round(cpu_pct, 2),
-        "mem_usage": mem_usage, "mem_limit": mem_limit,
-        "mem_pct": round((mem_usage / mem_limit * 100) if mem_limit else 0, 2),
+        "cpu_pct": _cpu_pct(s),
+        "mem_usage": mem_usage, "mem_limit": mem_limit, "mem_pct": mem_pct,
         "net_rx": net_rx, "net_tx": net_tx,
     }
 
@@ -1390,6 +1443,10 @@ def connections_list(contenedor: str | None = None, ip: str | None = None,
         filas = _registro.consultarConexiones(contenedor, ip, direccion, limite)
     except sqlite3.Error as e:
         raise HTTPException(500, f"No se pudo leer el registro de conexiones: {e}")
+    for fila in filas:
+        # La etiqueta es la de cuando se vio: esa IP puede ser hoy de otro contenedor.
+        etiquetas = {fila["ip"]: fila["origen"]} if fila["origen"] else {}
+        fila["ambito"] = trafico.clasificarAmbito(fila["ip"], etiquetas)
     motivo = _motivoSinConexiones()
     return {"ok": True, "activo": motivo is None, "motivo": motivo,
             "intervalo_segundos": cfg_ini.registroIntervaloConexiones,

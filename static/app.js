@@ -1655,6 +1655,8 @@ function containerRow(c) {
   const label = STATUS_LABELS[c.status] || c.status;
   const health = c.health
     ? `<div class="cell-sub health health-${esc(c.health)}" title="Healthcheck: ${esc(c.health)}">${esc(HEALTH_LABELS[c.health] || c.health)}</div>` : '';
+  const faultsBtn = c.health === 'unhealthy'
+    ? `<button class="btn-xs btn-red faults-btn" onclick="openFaults('${c.id}','${esc(c.name)}')">Ver fallos</button>` : '';
 
   // Docker publica el mismo puerto una vez por familia IP (v4 y v6): deduplicamos
   const portEntries = [...new Map(
@@ -1701,7 +1703,7 @@ function containerRow(c) {
   acts = acts.join('') + sep(4) + (rmBtn && acts.includes(rmBtn) ? sep(10) : '');
 
   const statsCell = isRunning
-    ? `<span class="mini-stats" id="mstat-${c.id}">${miniStats.get(c.id) || '—'}</span>`
+    ? `<span class="mini-stats" id="mstat-${c.id}">${miniStatsHtml(c.id)}</span>`
     : `<span class="dim">—</span>`;
   const tags = (c.service && c.service !== c.name
     ? `<span title="Servicio compose">${esc(c.service)}</span>` : '')
@@ -1712,7 +1714,7 @@ function containerRow(c) {
   return `<tr data-name="${esc((c.name + ' ' + (c.project || '') + ' ' + c.image).toLowerCase())}" data-state="${isRunning ? 'running' : 'stopped'}" data-group="${esc(containerGroup(c))}">
     <td title="${esc(c.name)}"><span class="mono cell-name">${esc(c.name)}</span>${service}</td>
     <td title="${esc(c.image)}"><span class="mono dim">${esc(shortImage(c.image))}</span></td>
-    <td><span class="status-dot ${cls}">${label}</span>${health}</td>
+    <td><span class="status-dot ${cls}">${label}</span>${health}${faultsBtn}</td>
     <td>${ports}</td>
     <td>${statsCell}</td>
     <td class="col-actions"><div class="actions actions-grid">${acts}</div></td>
@@ -1764,6 +1766,12 @@ function renderContainers(list) {
 // de un guion mientras llega el nuevo.
 const miniStats = new Map();
 
+function miniStatsHtml(id) {
+  const s = miniStats.get(id);
+  if (!s) return '—';
+  return `<b>${s.cpu != null ? `${s.cpu.toFixed(2)}%` : '—'}</b><span>${s.mem != null ? fmtBytes(s.mem) : '—'}</span>`;
+}
+
 // Una petición por contenedor: solo con la tabla a la vista.
 function refreshMiniStats() {
   if (currentView !== 'contenedores') return;
@@ -1795,9 +1803,14 @@ async function loadMiniStats(id) {
     const res = await fetch(`/api/containers/${id}/stats_once`);
     if (!res.ok) return;
     const d = await res.json();
-    miniStats.set(id, `<b>${d.cpu_pct.toFixed(1)}%</b><span>${fmtBytes(d.mem_usage)}</span>`);
+    // null = sin medición: se conserva el último valor de esa métrica
+    const last = miniStats.get(id);
+    const cpu = d.cpu_pct ?? last?.cpu;
+    const mem = d.mem_usage ?? last?.mem;
+    if (cpu == null && mem == null) return;
+    miniStats.set(id, { cpu, mem });
     const el = document.getElementById(`mstat-${id}`);
-    if (el) el.innerHTML = miniStats.get(id);
+    if (el) el.innerHTML = miniStatsHtml(id);
   } catch (_) {}
 }
 
@@ -2009,6 +2022,47 @@ function downloadLogs() {
   window.open(`/api/containers/${currentLogId}/logs/download`, '_blank');
 }
 
+// ── Fallos modal ───────────────────────────────────────────────────────────
+let faultsTarget = null;
+
+function openFaults(id, name) {
+  faultsTarget = id;
+  q('faults-container-name').textContent = name;
+  showModal('faults-modal');
+  loadFaults();
+}
+
+async function loadFaults() {
+  const id = faultsTarget;
+  q('faults-health').textContent = 'Cargando...';
+  q('faults-streak').textContent = '';
+  q('faults-logs').textContent = '';
+  q('faults-logs-note').textContent = '';
+  try {
+    const res = await fetch(`/api/containers/${id}/fallos`);
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.detail || JSON.stringify(body));
+    if (faultsTarget !== id) return; // se ha abierto otro contenedor entretanto
+    paintFaults(body);
+  } catch (err) {
+    if (faultsTarget === id) q('faults-health').textContent = `Error: ${err.message}`;
+  }
+}
+
+function paintFaults({ salud, logs }) {
+  const checks = salud ? salud.comprobaciones : [];
+  q('faults-health').textContent = checks.length
+    ? checks.map(c => `${new Date(c.fecha).toLocaleString('es')} · código ${c.codigo}\n${c.salida || '(sin salida)'}`).join('\n\n')
+    : 'Sin comprobaciones fallidas.';
+  q('faults-streak').textContent = salud && salud.seguidos ? plural(salud.seguidos, 'fallo seguido', 'fallos seguidos') : '';
+
+  q('faults-logs-note').textContent = `en las últimas ${logs.revisadas} líneas`
+    + (logs.omitidas ? ` · ${plural(logs.omitidas, 'línea anterior omitida', 'líneas anteriores omitidas')}` : '');
+  const out = q('faults-logs');
+  out.textContent = logs.lineas.length ? logs.lineas.join('\n') : 'Sin errores en los logs.';
+  out.scrollTop = out.scrollHeight;
+}
+
 // ── Stats modal ────────────────────────────────────────────────────────────
 function openStats(id, name) {
   q('stats-container-name').textContent = name;
@@ -2023,11 +2077,16 @@ function openStats(id, name) {
     try {
       const d = JSON.parse(data);
       if (d.error) return;
-      setBar('stats-cpu-bar', d.cpu_pct, 100);
-      setBar('stats-mem-bar', d.mem_pct, 100);
-      q('stats-cpu-val').textContent = `${d.cpu_pct.toFixed(2)}%`;
-      q('stats-mem-val').textContent =
-        `${fmtBytes(d.mem_usage)} / ${fmtBytes(d.mem_limit)} (${d.mem_pct.toFixed(1)}%)`;
+      // null = sin medición: se deja en pantalla el último valor
+      if (d.cpu_pct != null) {
+        setBar('stats-cpu-bar', d.cpu_pct, 100);
+        q('stats-cpu-val').textContent = `${d.cpu_pct.toFixed(2)}%`;
+      }
+      if (d.mem_usage != null) {
+        setBar('stats-mem-bar', d.mem_pct, 100);
+        q('stats-mem-val').textContent =
+          `${fmtBytes(d.mem_usage)} / ${fmtBytes(d.mem_limit)} (${d.mem_pct.toFixed(1)}%)`;
+      }
       q('stats-net-rx').textContent = fmtBytes(d.net_rx);
       q('stats-net-tx').textContent = fmtBytes(d.net_tx);
       pushChart(d.cpu_pct, d.mem_pct);
@@ -2706,7 +2765,12 @@ async function runCleanup() {
 // quién usa el panel (/api/auditoria). Se filtra en el navegador: los datos
 // ya vienen acotados por el servidor.
 let connData = null;
-let connTab = 'contenedor';
+let connTab = 'mapa';
+// Máximo que admite la API: el mapa pierde nodos si se queda corto.
+const CONN_LIMIT = 5000;
+// El mapa arranca con las dos direcciones y las tablas con las entrantes; cada
+// uno recuerda la suya al cambiar de pestaña.
+const connDirs = { mapa: '', tablas: 'entrante' };
 
 async function openConnections() {
   setConnTab(connTab);
@@ -2716,19 +2780,25 @@ async function openConnections() {
 async function loadConnections() {
   q('conn-list').innerHTML = '<span class="dim">Cargando...</span>';
   try {
-    const [rc, ra] = await Promise.all([fetch('/api/conexiones'), fetch('/api/auditoria')]);
+    const [rc, ra] = await Promise.all([fetch(`/api/conexiones?limite=${CONN_LIMIT}`), fetch('/api/auditoria'),
+      // Entrando directamente por la URL, la lista de contenedores aún no ha llegado.
+      data.containers.length ? null : loadContainers()]);
     if (!rc.ok) throw new Error(await apiError(rc));
     if (!ra.ok) throw new Error(await apiError(ra));
     connData = { conexiones: await rc.json(), auditoria: await ra.json() };
     renderConnections();
   } catch (err) {
     connData = null;
+    q('conn-mapa').classList.add('hidden');
     q('conn-list').innerHTML = `<span style="color:var(--red)">Error: ${esc(err.message)}</span>`;
   }
 }
 
+function connDirKey() { return connTab === 'mapa' ? 'mapa' : 'tablas'; }
+
 function setConnTab(tab) {
   connTab = tab;
+  q('conn-dir').value = connDirs[connDirKey()];
   document.querySelectorAll('#view-conexiones .conn-tab').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === tab);
     b.setAttribute('aria-selected', b.dataset.tab === tab);
@@ -2770,9 +2840,10 @@ function renderConnHint() {
       ? `Peticiones al panel de DockerManager con la IP de origen. Se guardan ${a.retencion_dias} días.`
       : 'La auditoría del panel está desactivada ([registro] auditoria en config.ini).';
   }
+  const capped = c.conexiones.length >= CONN_LIMIT ? ` Solo se muestran las ${CONN_LIMIT} más recientes.` : '';
   return c.activo
     ? `Muestreo cada ${c.intervalo_segundos} s: las conexiones más cortas pueden no aparecer. ` +
-      `Detrás de un proxy inverso se ve la IP del proxy. Se guardan ${c.retencion_dias} días.`
+      `Detrás de un proxy inverso se ve la IP del proxy. Se guardan ${c.retencion_dias} días.${capped}`
     : `El muestreo de conexiones no está activo: ${c.motivo}`;
 }
 
@@ -2823,9 +2894,16 @@ function renderConnPanel(filter) {
 }
 
 function renderConnections() {
+  connDirs[connDirKey()] = q('conn-dir').value;
   if (!connData) return;
   q('conn-hint').textContent = renderConnHint();
   const filter = q('conn-filter').value.trim().toLowerCase();
+  q('conn-mapa').classList.toggle('hidden', connTab !== 'mapa');
+  if (connTab === 'mapa') {
+    q('conn-list').innerHTML = '';
+    renderConnMap(connData.conexiones.conexiones, data.containers, filter, q('conn-dir').value);
+    return;
+  }
   if (connTab === 'panel') {
     q('conn-list').innerHTML = renderConnPanel(filter);
     return;
@@ -3165,11 +3243,12 @@ function closeModal(id) {
   if (id === 'stats-modal') closeStatsModal();
   if (id === 'log-modal') { if (logWs) { logWs.close(); logWs = null; } }
   if (id === 'term-modal') closeTerminal();
+  if (id === 'faults-modal') faultsTarget = null;
   if (id === 'proc-modal') currentProcId = null;
 }
 
 function closeAllModals() {
-  ['setup-modal','login-modal','log-modal','stats-modal','inspect-modal','proc-modal',
+  ['setup-modal','login-modal','log-modal','faults-modal','stats-modal','inspect-modal','proc-modal',
    'pull-modal','term-modal','create-modal','history-modal','chpass-modal','update-modal','settings-modal']
     .forEach(id => q(id).classList.add('hidden'));
   if (statsWs) { statsWs.close(); statsWs = null; }

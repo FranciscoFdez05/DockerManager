@@ -50,6 +50,7 @@
     <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5 7 5 5-5 5M12 18h7"/></symbol>
     <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 2.6-6.4L3 8M3 3v5h5M12 7v5l3 2"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
   </svg>
 
@@ -330,7 +331,8 @@
         <section id="view-conexiones" class="view hidden">
           <div class="conn-tabs">
             <div class="conn-tablist" role="tablist" aria-label="Conexiones">
-              <button class="conn-tab active" data-tab="contenedor" role="tab" onclick="setConnTab('contenedor')">Por contenedor</button>
+              <button class="conn-tab active" data-tab="mapa" role="tab" onclick="setConnTab('mapa')">Mapa</button>
+              <button class="conn-tab" data-tab="contenedor" role="tab" onclick="setConnTab('contenedor')">Por contenedor</button>
               <button class="conn-tab" data-tab="ip" role="tab" onclick="setConnTab('ip')">Por IP</button>
               <button class="conn-tab" data-tab="panel" role="tab" onclick="setConnTab('panel')">Panel</button>
             </div>
@@ -347,6 +349,20 @@
             </label>
           </div>
           <div id="conn-list" class="conn-list"></div>
+          <div id="conn-mapa" class="map-layout hidden">
+            <div class="map-stage">
+              <div class="map-bar">
+                <button id="map-back" type="button" class="btn-xs" onclick="mapBack()">Atrás</button>
+                <button id="map-home" type="button" class="btn-xs" onclick="mapHome()">Vista general</button>
+                <strong id="map-where" class="map-where" aria-live="polite"></strong>
+                <button type="button" class="btn-xs" aria-label="Alejar" title="Alejar" onclick="zoomMap(1.3)">&minus;</button>
+                <button type="button" class="btn-xs" aria-label="Acercar" title="Acercar" onclick="zoomMap(1 / 1.3)">+</button>
+                <button type="button" class="btn-xs" onclick="fitMap()">Ajustar</button>
+              </div>
+              <svg id="map-svg" class="map-svg" role="group" aria-label="Mapa de conexiones"></svg>
+            </div>
+            <aside id="map-panel" class="srv-panel map-panel" aria-label="Detalle del nodo"></aside>
+          </div>
         </section>
 
         <!-- Sistema -->
@@ -401,6 +417,26 @@
         </div>
       </div>
       <div id="log-output" class="log-output"></div>
+    </div>
+  </div>
+
+  <!-- ── Modal: Fallos ── -->
+  <div id="faults-modal" class="modal hidden">
+    <div class="modal-content">
+      <div class="modal-header">
+        <div class="modal-title">
+          <span class="modal-label">Fallos</span>
+          <span id="faults-container-name"></span>
+        </div>
+        <div class="modal-actions">
+          <button class="btn-icon" onclick="loadFaults()"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>Actualizar</button>
+          <button class="btn-close" onclick="closeModal('faults-modal')">&#x2715; Cerrar</button>
+        </div>
+      </div>
+      <h3 class="faults-title">Comprobación de salud <span id="faults-streak" class="dim"></span></h3>
+      <div id="faults-health" class="log-output faults-health"></div>
+      <h3 class="faults-title">Errores en los logs <span id="faults-logs-note" class="dim"></span></h3>
+      <div id="faults-logs" class="log-output"></div>
     </div>
   </div>
 
@@ -690,6 +726,7 @@
   <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js" integrity="sha384-/nfmYPUzWMS6v2atn8hbljz7NE0EI1iGx34lJaNzyVjWGDzMv+ciUZUeJpKA3Glc" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js" integrity="sha384-AQLWHRKAgdTxkolJcLOELg4E9rE89CPE2xMy3tIRFn08NcGKPTsELdvKomqji+DL" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js" integrity="sha384-e6nUZLBkQ86NJ6TVVKAeSaK8jWa3NhkYWZFomE39AvDbQWeie9PlQqM3pmYW5d1g" crossorigin="anonymous"></script>
+  <script src="mapa.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

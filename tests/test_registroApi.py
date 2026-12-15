@@ -118,9 +118,41 @@ def test_conexiones_filtra_y_explica_si_esta_inactivo(cliente, reg, main, monkey
     assert len(datos["conexiones"]) == 2
 
 
+def test_conexiones_incluye_el_ambito(cliente, reg, main, monkeypatch):
+    configurar(cliente)
+    monkeypatch.setattr(main, "_lectorProc", SimpleNamespace(comprobar=lambda: None))
+    reg.registrarConexiones("web", [
+        conexiones.Conexion("entrante", "192.168.1.50", 80),
+        conexiones.Conexion("entrante", "8.8.8.8", 80),
+        conexiones.Conexion("saliente", "2606:4700:4700::1111", 443),
+        conexiones.Conexion("saliente", "172.18.0.3", 5432, "db"),
+        conexiones.Conexion("saliente", "172.18.0.9", 6379),  # contenedor sin identificar
+    ])
+    ambitos = {c["ip"]: c["ambito"] for c in cliente.get("/api/conexiones").json()["conexiones"]}
+    assert ambitos == {"192.168.1.50": "lan", "8.8.8.8": "internet", "2606:4700:4700::1111": "internet",
+                       "172.18.0.3": "docker", "172.18.0.9": "lan"}
+
+
 def test_conexiones_direccion_invalida(cliente):
     configurar(cliente)
     assert cliente.get("/api/conexiones", params={"direccion": "lateral"}).status_code == 400
+
+
+def test_conexiones_sin_datos(cliente):
+    configurar(cliente)
+    assert cliente.get("/api/conexiones").json()["conexiones"] == []
+
+
+@pytest.mark.parametrize("limite, esperadas", [(1, 1), (0, 1), (-5, 1), (10**9, 3)])
+def test_conexiones_acota_el_limite(cliente, reg, limite, esperadas):
+    configurar(cliente)
+    reg.registrarConexiones("web", [conexiones.Conexion("entrante", f"192.168.1.{i}", 80) for i in range(3)])
+    assert len(cliente.get("/api/conexiones", params={"limite": limite}).json()["conexiones"]) == esperadas
+
+
+def test_conexiones_limite_no_numerico(cliente):
+    configurar(cliente)
+    assert cliente.get("/api/conexiones", params={"limite": "muchas"}).status_code == 422
 
 
 def test_error_de_sqlite_da_500(cliente, main, monkeypatch):

@@ -3,6 +3,16 @@
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 `docker-update.sh` imprime la primera sección al actualizar.
 
+## [1.5.0] - 2026-12-15
+
+### Añadido
+- Pestaña **Mapa** en **Conexiones**: grafo interactivo con el servidor en el centro y sus contenedores alrededor. Al pulsar un contenedor o una IP pasa al centro y se ve qué recibe y qué hace, con grupos desplegables (Internet, red local y contenedores), zoom y un panel con puertos, fechas y muestras. Es la pestaña que se abre por defecto. `GET /api/conexiones` devuelve `ambito` en cada fila (`static/mapa.js`).
+- Botón **Ver fallos** en los contenedores con estado «Con fallos». Abre una ventana solo con los fallos: las últimas comprobaciones de salud fallidas, con su salida, y los errores de las últimas 5000 líneas de log. Endpoint `GET /api/containers/{id}/fallos` (`fallos.py`).
+
+### Corregido
+- El consumo de un contenedor pasaba a 0 % cuando Docker no daba una medición válida (por ejemplo, durante un reinicio). Ahora se mantiene el último valor recibido; un 0 % es siempre una medición real. En la API, `cpu_pct` y los campos `mem_*` valen `null` si no hay medición.
+- La tabla de contenedores muestra la CPU con dos decimales, como la ventana Stats: un consumo bajo ya no aparece como `0.0%`.
+
 ## [1.4.2] - 2026-12-15
 
 ### Corregido
