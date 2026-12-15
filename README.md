@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.4.1-blue" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.4.2-blue" alt="Version"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -235,7 +235,7 @@ Caddy runs as root inside its container, like in the other two projects. The off
 ./docker-update.sh
 ```
 
-**From the web UI** — click the version badge in the header (`v1.4.1`) to open the update
+**From the web UI** — click the version badge in the header (`v1.4.2`) to open the update
 dropdown: installed vs. latest published version (read from `version.py` on the GitHub
 branch), **Check versions** and **Update now**. A dot appears on the badge when a new version
 is out. Both buttons open the update window, with both versions and the release notes of

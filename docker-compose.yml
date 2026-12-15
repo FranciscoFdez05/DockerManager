@@ -11,7 +11,9 @@ services:
     # chown a root dejaría el buzón sin permisos para el vigilante del host.
     entrypoint: ["sh", "-c", "[ -z '${DM_UID:-}' ] || chown -R '${DM_UID:-}:${DM_GID:-}' /data /actualizacion"]
     cap_drop: [ALL]
-    cap_add: [CHOWN]
+    # DAC_READ_SEARCH: sin ella, root no puede entrar en /data/tls (0700, del
+    # usuario de la app), chown -R sale con error y la app no llega a arrancar.
+    cap_add: [CHOWN, DAC_READ_SEARCH]
     security_opt: ["no-new-privileges:true"]
     network_mode: none
     restart: "no"

@@ -3,6 +3,12 @@
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 `docker-update.sh` imprime la primera sección al actualizar.
 
+## [1.4.2] - 2026-12-15
+
+### Corregido
+- `dockermanager-permisos` fallaba en cuanto existía `/data/tls`, porque es una carpeta privada (`0700`) del usuario de la app y el servicio no tenía permiso para entrar. La app no arrancaba al actualizar y tampoco al volver a la versión anterior. Ahora tiene la capability `DAC_READ_SEARCH`, que deja leer pero no escribir.
+- Si la versión nueva no arranca, `docker-update.sh` muestra también el log de `dockermanager-permisos`.
+
 ## [1.4.1] - 2026-12-15
 
 ### Corregido

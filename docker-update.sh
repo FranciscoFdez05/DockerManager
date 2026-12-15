@@ -346,7 +346,8 @@ error "La versión $VERSION_NUEVA no responde tras ${ESPERA_SALUD}s. Volviendo a
 
 echo
 echo "Últimas líneas del log:"
-docker compose logs --tail 40 "$SERVICIO" 2>&1 || true
+# También el servicio de permisos: si falla él, la app ni arranca y no deja log.
+docker compose logs --tail 40 "$SERVICIO" dockermanager-permisos 2>&1 || true
 
 if [ "$VERSION_ANTERIOR" != "desconocida" ] \
    && [ "$VERSION_ANTERIOR" != "$VERSION_NUEVA" ] \

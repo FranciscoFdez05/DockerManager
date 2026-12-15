@@ -186,6 +186,19 @@ def testDescargaFallidaNoTocaElContenedor(proyecto):
     assert _enMarcha(proyecto) == "1.2.0"
 
 
+def testElServicioDePermisosPuedeEntrarEnCarpetasPrivadas():
+    """Con cap_drop ALL, chown -R necesita DAC_READ_SEARCH para /data/tls (0700)."""
+    compose = (RAIZ / "docker-compose.yml").read_text(encoding="utf-8")
+    servicio = compose.split("  dockermanager-permisos:\n", 1)[1].split("\n  dockermanager:\n", 1)[0]
+    assert "cap_add: [CHOWN, DAC_READ_SEARCH]" in servicio
+
+
+def testSiFallaElArranqueSeVeElLogDePermisos(proyecto):
+    _pasada(proyecto, FALLA_UP="1.3.0")
+    llamadas = (proyecto / "falso/llamadas").read_text(encoding="utf-8")
+    assert "compose logs --tail 40 dockermanager dockermanager-permisos" in llamadas
+
+
 def _crearCerrojo(proyecto: Path, pid: str | None, minutos: int = 0) -> Path:
     cerrojo = proyecto / "data/actualizacion/.cerrojo"
     cerrojo.mkdir()
