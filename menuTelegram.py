@@ -5,8 +5,10 @@ habla con Telegram: de enviar, editar y comprobar quién pulsa se encarga
 ``telegrama.Receptor``. Así el menú se prueba sin red.
 
 Decisiones:
-  - Cada botón lleva ``"<operación>:<argumento>"``. Telegram limita ese dato a
-    64 bytes, por eso se usa el ID corto y no el nombre del contenedor.
+  - Los contenedores se agrupan igual que en la web (``groupKeyOf`` de app.js).
+  - Cada botón lleva ``"<operación>:<argumento>[.<página>]"``. Telegram limita
+    ese dato a 64 bytes: por eso van el ID corto del contenedor y un hash del
+    grupo, y no sus nombres.
   - Apagar y reiniciar pasan por una pantalla de confirmación: un toque
     accidental en el móvil no debe tirar un servicio.
   - No hay botón de eliminar: no se puede deshacer.
@@ -15,6 +17,7 @@ Decisiones:
     antiguos siguen en el chat con sus botones.
 """
 
+import hashlib
 import logging
 import re
 from typing import Any, Callable
@@ -27,11 +30,12 @@ from telegrama import Boton, Respuesta, Teclado, bloquePre, escapar, prefijoMens
 
 logger = logging.getLogger(__name__)
 
-contenedoresPorPagina = 10
+botonesPorPagina = 10
+etiquetaProyecto = "com.docker.compose.project"
 lineasLog = 40
 lineasFallosMostradas = 25
 
-_patronDatos = re.compile(r"(?P<operacion>[a-zA-Z]+):(?P<argumento>[0-9a-f]{1,12})")
+_patronDatos = re.compile(r"(?P<operacion>[a-zA-Z]+):(?P<argumento>[0-9a-f]{1,12})(?:\.(?P<pagina>\d{1,3}))?")
 _volverALista: Teclado = [[("« Contenedores", "lista:0")]]
 
 _estadosLegibles = {
@@ -113,6 +117,69 @@ def tecladoAviso(idContenedor: str) -> Teclado:
     ]
 
 
+def _prefijoNombre(nombre: str) -> str:
+    return re.split(r"[-_.]", nombre, maxsplit=1)[0]
+
+
+def _claveGrupo(nombre: str, proyecto: str | None) -> str:
+    return (proyecto or _prefijoNombre(nombre)).lower()
+
+
+def _idGrupo(clave: str) -> str:
+    return hashlib.sha256(clave.encode("utf-8")).hexdigest()[:12]
+
+
+def _agrupar(contenedores: list[dict]) -> dict[str, list[dict]]:
+    """Reparte los contenedores por grupo, cada uno ordenado por nombre."""
+    grupos: dict[str, list[dict]] = {}
+    for c in sorted(contenedores, key=lambda c: c["name"].lower()):
+        grupos.setdefault(_claveGrupo(c["name"], c.get("project")), []).append(c)
+    return grupos
+
+
+def _resumenEstado(contenedores: list[dict]) -> str:
+    # Los finalizados no cuentan, como en /estado: ya hicieron su trabajo.
+    esperados = [c for c in contenedores if not c.get("finalizado")]
+    if not esperados:
+        return "finalizado"
+    enMarcha = sum(1 for c in esperados if c["status"] == "running")
+    conFallos = sum(1 for c in esperados if c.get("health") == "unhealthy")
+    return f"{enMarcha}/{len(esperados)} en marcha" + (f", {conFallos} con fallos" if conFallos else "")
+
+
+def _botonContenedor(contenedor: dict) -> Boton:
+    estado = estadoLegible(contenedor["status"], contenedor.get("health"), bool(contenedor.get("finalizado")))
+    return (f"{contenedor['name']} - {estado}", f"ficha:{contenedor['id']}")
+
+
+def _pantallaPaginada(texto: str, botones: list[Boton], pagina: int, prefijoPagina: str,
+                      extra: list[Boton]) -> Respuesta:
+    """Monta una lista de botones, uno por fila, con su navegación.
+
+    Args:
+        texto: Cabecera HTML.
+        botones: Todos los botones, al menos uno.
+        pagina: Página pedida; si ya no existe se usa la última.
+        prefijoPagina: Dato de los botones de página, a falta del número.
+        extra: Botones que acompañan a «Actualizar».
+    """
+    ultima = (len(botones) - 1) // botonesPorPagina
+    pagina = min(pagina, ultima)
+    inicio = pagina * botonesPorPagina
+    teclado: Teclado = [[boton] for boton in botones[inicio:inicio + botonesPorPagina]]
+    navegacion: list[Boton] = []
+    if pagina > 0:
+        navegacion.append(("« Anterior", f"{prefijoPagina}{pagina - 1}"))
+    if pagina < ultima:
+        navegacion.append(("Siguiente »", f"{prefijoPagina}{pagina + 1}"))
+    if navegacion:
+        teclado.append(navegacion)
+    teclado.append([("Actualizar", f"{prefijoPagina}{pagina}"), *extra])
+    if ultima:
+        texto += f"\nPágina {pagina + 1} de {ultima + 1}"
+    return Respuesta(texto, teclado)
+
+
 class MenuContenedores:
     """Pantallas del menú «Dockers» y acciones sobre los contenedores.
 
@@ -145,38 +212,47 @@ class MenuContenedores:
         return f"{_textosAccion[self._separar(datos)[0]][0]} el contenedor..."
 
     def lista(self, pagina: int = 0) -> Respuesta:
-        """Pantalla principal: un botón por contenedor, por orden alfabético.
+        """Pantalla principal: un botón por grupo, por orden alfabético.
+
+        Los grupos de un solo contenedor llevan directamente a su ficha.
 
         Args:
             pagina: Página pedida; si ya no existe se muestra la última.
 
         Returns:
-            La pantalla con los contenedores de esa página.
+            La pantalla con los grupos de esa página.
         """
-        contenedores = sorted(self._listar(), key=lambda c: c["name"].lower())
+        contenedores = self._listar()
         if not contenedores:
             return Respuesta("No hay contenedores.", [[("Actualizar", "lista:0")]])
-        ultima = (len(contenedores) - 1) // contenedoresPorPagina
-        pagina = min(pagina, ultima)
-        inicio = pagina * contenedoresPorPagina
-        teclado: Teclado = [
-            [(f"{c['name']} - {estadoLegible(c['status'], c.get('health'), bool(c.get('finalizado')))}",
-              f"ficha:{c['id']}")]
-            for c in contenedores[inicio:inicio + contenedoresPorPagina]
-        ]
-        navegacion: list[Boton] = []
-        if pagina > 0:
-            navegacion.append(("« Anterior", f"lista:{pagina - 1}"))
-        if pagina < ultima:
-            navegacion.append(("Siguiente »", f"lista:{pagina + 1}"))
-        if navegacion:
-            teclado.append(navegacion)
-        teclado.append([("Actualizar", f"lista:{pagina}")])
-        enMarcha = sum(1 for c in contenedores if c["status"] == "running")
-        texto = f"<b>Contenedores</b>\n{enMarcha} de {len(contenedores)} en marcha. Elige uno:"
-        if ultima:
-            texto += f"\nPágina {pagina + 1} de {ultima + 1}"
-        return Respuesta(texto, teclado)
+        botones = []
+        for clave, miembros in sorted(_agrupar(contenedores).items()):
+            if len(miembros) == 1:
+                botones.append(_botonContenedor(miembros[0]))
+            else:
+                titulo = miembros[0].get("project") or _prefijoNombre(miembros[0]["name"])
+                botones.append((f"{titulo} - {_resumenEstado(miembros)}", f"grupo:{_idGrupo(clave)}"))
+        return _pantallaPaginada(f"<b>Contenedores</b>\n{_resumenEstado(contenedores)}. Elige uno:",
+                                 botones, pagina, "lista:", [])
+
+    def grupo(self, idGrupo: str, pagina: int = 0) -> Respuesta:
+        """Pantalla de un grupo: un botón por contenedor.
+
+        Args:
+            idGrupo: Identificador que lleva el botón (ver ``_idGrupo``).
+            pagina: Página pedida; si ya no existe se muestra la última.
+
+        Returns:
+            La pantalla del grupo, o la principal si ya no existe o solo le
+            queda un contenedor, que allí tiene su propio botón.
+        """
+        for clave, miembros in _agrupar(self._listar()).items():
+            if _idGrupo(clave) == idGrupo and len(miembros) > 1:
+                titulo = miembros[0].get("project") or _prefijoNombre(miembros[0]["name"])
+                return _pantallaPaginada(f"<b>{escapar(titulo)}</b>\n{_resumenEstado(miembros)}. Elige uno:",
+                                         [_botonContenedor(c) for c in miembros], pagina,
+                                         f"grupo:{idGrupo}.", _volverALista[0])
+        return self.lista()
 
     def atender(self, datos: str) -> Respuesta:
         """Resuelve la pulsación de un botón, ejecutando la acción si lo es.
@@ -188,10 +264,12 @@ class MenuContenedores:
             La pantalla que hay que mostrar. Los errores de Docker también se
             devuelven como pantalla: quien pulsa tiene que ver que ha fallado.
         """
-        operacion, argumento = self._separar(datos)
+        operacion, argumento, pagina = self._separar(datos)
         try:
             if operacion == "lista" and argumento.isdigit():
                 return self.lista(int(argumento))
+            if operacion == "grupo":
+                return self.grupo(argumento, pagina)
             if operacion not in self._pantallas and operacion not in _textosAccion:
                 return Respuesta("Ese botón ya no es válido.", _volverALista)
             contenedor = self._obtenerCliente().containers.get(argumento)
@@ -206,9 +284,11 @@ class MenuContenedores:
             return Respuesta(f"<b>Docker ha devuelto un error</b>\n{bloquePre([str(error)])}", _volverALista)
 
     @staticmethod
-    def _separar(datos: str) -> tuple[str, str]:
+    def _separar(datos: str) -> tuple[str, str, int]:
         coincidencia = _patronDatos.fullmatch(datos)
-        return (coincidencia["operacion"], coincidencia["argumento"]) if coincidencia else ("", "")
+        if not coincidencia:
+            return ("", "", 0)
+        return (coincidencia["operacion"], coincidencia["argumento"], int(coincidencia["pagina"] or 0))
 
     def _ejecutar(self, operacion: str, contenedor: Any) -> Respuesta:
         if operacion == "apagarSi":
@@ -245,10 +325,12 @@ class MenuContenedores:
         lineas.append(f"Imagen: <code>{escapar((attrs.get('Config') or {}).get('Image', ''))}</code>")
 
         corto = contenedor.id[:12]
+        proyecto = ((attrs.get("Config") or {}).get("Labels") or {}).get(etiquetaProyecto)
+        idGrupo = _idGrupo(_claveGrupo(contenedor.name, proyecto))
         return Respuesta("\n".join(lineas), [
             self._botonesAccion(contenedor, corto),
             [("Logs", f"logs:{corto}"), ("Fallos", f"fallos:{corto}")],
-            [("Actualizar", f"ficha:{corto}"), *_volverALista[0]],
+            [("Actualizar", f"ficha:{corto}"), ("« Volver", f"grupo:{idGrupo}")],
         ])
 
     def _botonesAccion(self, contenedor: Any, corto: str) -> list[Boton]:

@@ -3,6 +3,11 @@
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 `docker-update.sh` imprime la primera sección al actualizar.
 
+## [1.7.1] - 2026-12-16
+
+### Cambiado
+- El menú `Dockers` del bot de Telegram muestra los contenedores por grupos, los mismos que la web, con cuántos están en marcha y cuántos con fallos. Al pulsar un grupo salen sus contenedores. Los grupos de un solo contenedor abren directamente su ficha.
+
 ## [1.7.0] - 2026-12-16
 
 ### Añadido

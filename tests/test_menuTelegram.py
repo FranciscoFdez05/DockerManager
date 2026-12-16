@@ -136,6 +136,55 @@ def test_lista_pagina_y_ordena():
     assert all(len(datos.encode()) <= 64 for datos in datosDe(primera))
 
 
+def listadoConGrupos():
+    def c(i, nombre, proyecto=None, **extra):
+        return {"id": f"{i:012x}", "name": nombre, "project": proyecto, "status": "running", **extra}
+
+    return [c(1, "PorfolioManager", "porfoliomanager"),
+            c(2, "PorfolioManager-caddy", "porfoliomanager", health="unhealthy"),
+            c(3, "permisos", "porfoliomanager", status="exited", finalizado=True),
+            c(4, "osintelegrambot"), c(5, "web-a"), c(6, "web_b", status="exited")]
+
+
+def test_lista_muestra_un_boton_por_grupo():
+    respuesta = crearMenu(listado=listadoConGrupos()).lista()
+    textos = [fila[0][0] for fila in respuesta.teclado]
+    assert textos == ["osintelegrambot - en marcha", "porfoliomanager - 2/2 en marcha, 1 con fallos",
+                      "web - 1/2 en marcha", "Actualizar"]
+    assert respuesta.teclado[0][0][1] == "ficha:000000000004"  # un solo contenedor: directo a su ficha
+    assert "4/5 en marcha" in respuesta.texto
+
+
+def test_grupo_muestra_sus_contenedores_y_vuelve():
+    menu = crearMenu(listado=listadoConGrupos())
+    datos = menu.lista().teclado[1][0][1]
+    assert not menu.esAccion(datos)
+    respuesta = menu.atender(datos)
+    assert [fila[0][0] for fila in respuesta.teclado[:-1]] == [
+        "permisos - finalizado", "PorfolioManager - en marcha", "PorfolioManager-caddy - con fallos"]
+    assert "lista:0" in datosDe(respuesta)
+
+
+def test_grupo_largo_se_pagina():
+    menu = crearMenu(listado=[{"id": f"{i:012x}", "name": f"app-{i:02}", "status": "running"} for i in range(12)])
+    datos = menu.lista().teclado[0][0][1]
+    siguiente = menu.atender(datos).teclado[-2][0][1]
+    assert siguiente == f"{datos}.1" and len(siguiente.encode()) <= 64
+    assert [fila[0][0] for fila in menu.atender(siguiente).teclado[:2]] == ["app-10 - en marcha", "app-11 - en marcha"]
+
+
+def test_grupo_que_ya_no_existe_lleva_a_la_lista():
+    menu = crearMenu(listado=listadoConGrupos())
+    assert menu.atender("grupo:ffffffffffff") == menu.lista()
+
+
+def test_ficha_vuelve_a_su_grupo():
+    contenedor = ContenedorFalso(name="PorfolioManager")
+    contenedor.attrs["Config"]["Labels"] = {menuTelegram.etiquetaProyecto: "porfoliomanager"}
+    menu = crearMenu(contenedor, listado=listadoConGrupos())
+    assert menu.lista().teclado[1][0][1] in datosDe(menu.atender(f"ficha:{WEB}"))
+
+
 def test_lista_vacia():
     assert crearMenu().lista().texto == "No hay contenedores."
 

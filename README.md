@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.7.0-blue" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.7.1-blue" alt="Version"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -95,7 +95,7 @@
 - New version published and update result (ok / failed with the script output)
 - Critical CPU temperature and disk almost full, with a recovery notice
 - New errors in the logs of running containers: at most one alert per container every 30 minutes, with the rest summed up in the next one. Detection is heuristic, so expect some false positives
-- Button menu: type `Dockers` (or `/dockers`) to list your containers, see their state, read their latest logs and failures, and start, stop or restart them. Stop and restart ask for confirmation, and container alerts carry the same buttons
+- Button menu: type `Dockers` (or `/dockers`) to list your containers, grouped by Compose project as in the web UI, see their state, read their latest logs and failures, and start, stop or restart them. Stop and restart ask for confirmation, and container alerts carry the same buttons
 - DockerManager and its Caddy cannot be stopped from the bot, only restarted. Containers cannot be deleted from it
 - Text commands: `/estado`, `/contenedores`, `/ayuda`. Typing `/` suggests them all, only to authorized users
 - Only the user IDs in `TELEGRAM_IDS_PERMITIDOS` receive alerts, get answers or can press buttons, and only in a private chat. Messages from anyone else are dropped without reading their text or replying
@@ -247,7 +247,7 @@ Caddy runs as root inside its container, like in the other two projects. The off
 ./docker-update.sh
 ```
 
-**From the web UI** — click the version badge in the header (`v1.7.0`) to open the update
+**From the web UI** — click the version badge in the header (`v1.7.1`) to open the update
 dropdown: installed vs. latest published version (read from `version.py` on the GitHub
 branch), **Check versions** and **Update now**. A dot appears on the badge when a new version
 is out. Both buttons open the update window, with both versions and the release notes of

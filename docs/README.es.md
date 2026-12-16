@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.7.0-blue" alt="Versión"></a>
+  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.7.1-blue" alt="Versión"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -94,7 +94,7 @@ Interfaz web **autoalojada** para gestionar Docker desde el navegador. Construid
 - Versión nueva publicada y resultado de la actualización (correcta o fallida, con la salida del script)
 - Temperatura de CPU crítica y disco casi lleno, con aviso de recuperación
 - Errores nuevos en los logs de los contenedores en marcha: como mucho un aviso por contenedor cada 30 minutos, con el resto acumulado en el siguiente. La detección es aproximada y puede dar algún falso positivo
-- Menú de botones: escribe `Dockers` (o `/dockers`) para listar los contenedores, ver su estado, sus últimos logs y sus fallos, y encenderlos, apagarlos o reiniciarlos. Apagar y reiniciar piden confirmación, y los avisos de contenedores llevan los mismos botones
+- Menú de botones: escribe `Dockers` (o `/dockers`) para listar los contenedores, agrupados por proyecto de Compose como en la web, ver su estado, sus últimos logs y sus fallos, y encenderlos, apagarlos o reiniciarlos. Apagar y reiniciar piden confirmación, y los avisos de contenedores llevan los mismos botones
 - DockerManager y su Caddy no se pueden apagar desde el bot, solo reiniciar. Tampoco se pueden eliminar contenedores
 - Comandos de texto: `/estado`, `/contenedores`, `/ayuda`. Al escribir `/` se sugieren todos, solo a los usuarios autorizados
 - Solo los IDs de `TELEGRAM_IDS_PERMITIDOS` reciben avisos, obtienen respuesta y pueden pulsar botones, y solo por chat privado. Los mensajes de cualquier otro se descartan sin leer su texto ni contestar
@@ -246,7 +246,7 @@ Caddy corre como root dentro de su contenedor, como en los otros dos proyectos. 
 ./docker-update.sh
 ```
 
-**Desde la web** — pulsa la versión de la cabecera (`v1.7.0`) y se abre el desplegable de
+**Desde la web** — pulsa la versión de la cabecera (`v1.7.1`) y se abre el desplegable de
 actualización: versión instalada y última publicada (leída del `version.py` de la rama en
 GitHub), **Comprobar versiones** y **Actualizar ahora**. Si hay versión nueva, la versión lleva
 un punto ámbar. Los dos botones abren la ventana de actualización, con las dos versiones y las
