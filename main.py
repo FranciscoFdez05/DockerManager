@@ -1331,7 +1331,7 @@ def _construirTelegram(anterior: telegrama.ServicioTelegram | None = None) -> No
                                          _noDetenibleDesdeTelegram)
     comandos = avisos.crearComandos(__version__, _listarContenedoresTelegram, host_stats, menu.lista)
     _telegram = telegrama.construir(config.token, config.idsTexto, config.categoriasTexto, comandos,
-                                    config.timeoutSegundos, menu)
+                                    config.timeoutSegundos, menu, avisos.comandosVisibles)
     if _telegram is None:
         return
     _telegram.iniciar(anterior)

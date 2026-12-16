@@ -1,6 +1,7 @@
 """Tests del menú de botones de Telegram y de los avisos de errores en logs (sin red ni Docker)."""
 
 import os
+import re
 import sys
 import threading
 
@@ -320,6 +321,43 @@ def test_editar_sin_cambios_no_es_un_error(monkeypatch):
     clienteGrabado(monkeypatch, igual)[0].editarMensaje(1, 2, "x")
     with pytest.raises(telegrama.ErrorTelegram):
         clienteGrabado(monkeypatch, telegrama.ErrorTelegram("otro"))[0].editarMensaje(1, 2, "x")
+
+
+# ── Comandos sugeridos al escribir «/» ────────────────────────────────────────
+def test_comandos_visibles_son_validos_y_existen():
+    comandos = avisos.crearComandos("1.0", lambda: [], lambda: {}, crearMenu().lista)
+    for nombre, descripcion in avisos.comandosVisibles:
+        assert f"/{nombre}" in comandos and f"/{nombre} - " in avisos.textoAyuda()
+        assert re.fullmatch(r"[a-z0-9_]{1,32}", nombre) and 1 <= len(descripcion) <= 256  # límites de la API
+
+
+def test_publicar_comandos_solo_en_el_chat_indicado(monkeypatch):
+    cliente, llamadas = clienteGrabado(monkeypatch)
+    cliente.publicarComandos(5, [("ayuda", "esta ayuda")])
+    assert llamadas == [("setMyCommands", {"commands": [{"command": "ayuda", "description": "esta ayuda"}],
+                                           "scope": {"type": "chat", "chat_id": 5}})]
+
+
+def test_comandos_se_publican_al_arrancar_y_se_reintentan_con_el_primer_mensaje():
+    class ClienteComandos(ClienteFalso):
+        def publicarComandos(self, chatId, comandos):
+            self._anotar("publicar", chatId)
+
+        def obtenerActualizaciones(self, offset, espera):
+            receptor.detener()
+            return []
+
+    cliente = ClienteComandos(fallaAl="publicar")  # el usuario aún no ha abierto el chat
+    receptor = telegrama.Receptor(cliente, frozenset({USUARIO}), {"/ayuda": avisos.textoAyuda},
+                                  reloj=lambda: AHORA, comandosVisibles=avisos.comandosVisibles)
+    receptor.iniciar()
+    receptor.esperarFin(5)
+    assert cliente.orden == []
+    cliente.fallaAl = None
+    mensaje = {"update_id": 1, "message": {"from": {"id": USUARIO}, "chat": {"id": USUARIO, "type": "private"},
+                                           "date": AHORA, "text": "/start"}}
+    receptor.procesar([mensaje, mensaje])
+    assert cliente.metodos() == ["publicar", "enviar", "enviar"]
 
 
 # ── Errores en los logs ───────────────────────────────────────────────────────

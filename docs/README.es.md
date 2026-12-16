@@ -96,7 +96,7 @@ Interfaz web **autoalojada** para gestionar Docker desde el navegador. Construid
 - Errores nuevos en los logs de los contenedores en marcha: como mucho un aviso por contenedor cada 30 minutos, con el resto acumulado en el siguiente. La detección es aproximada y puede dar algún falso positivo
 - Menú de botones: escribe `Dockers` (o `/dockers`) para listar los contenedores, ver su estado, sus últimos logs y sus fallos, y encenderlos, apagarlos o reiniciarlos. Apagar y reiniciar piden confirmación, y los avisos de contenedores llevan los mismos botones
 - DockerManager y su Caddy no se pueden apagar desde el bot, solo reiniciar. Tampoco se pueden eliminar contenedores
-- Comandos de texto: `/estado`, `/contenedores`, `/ayuda`
+- Comandos de texto: `/estado`, `/contenedores`, `/ayuda`. Al escribir `/` se sugieren todos, solo a los usuarios autorizados
 - Solo los IDs de `TELEGRAM_IDS_PERMITIDOS` reciben avisos, obtienen respuesta y pueden pulsar botones, y solo por chat privado. Los mensajes de cualquier otro se descartan sin leer su texto ni contestar
 - Long-polling, sin webhook: no se expone ningún puerto adicional
 

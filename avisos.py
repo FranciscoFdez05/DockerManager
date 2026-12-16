@@ -423,13 +423,19 @@ def textoConfiguracionInicial(ip: str) -> str:
 
 
 # ── Comandos ──────────────────────────────────────────────────────────────────
+# Los que Telegram sugiere al escribir «/» y los que lista la ayuda.
+comandosVisibles: tuple[tuple[str, str], ...] = (
+    ("dockers", "gestionar los contenedores con botones"),
+    ("estado", "resumen del servidor y de los contenedores"),
+    ("contenedores", "lista de contenedores y su estado"),
+    ("ayuda", "esta ayuda"),
+)
+
+
 def textoAyuda() -> str:
     """Respuesta a /ayuda, /start y a cualquier comando desconocido."""
-    return ("<b>DockerManager</b>\n"
-            "/dockers - gestionar los contenedores con botones (también vale escribir «Dockers»)\n"
-            "/estado - resumen del servidor y de los contenedores\n"
-            "/contenedores - lista de contenedores y su estado\n"
-            "/ayuda - esta ayuda")
+    lineas = [f"/{nombre} - {descripcion}" for nombre, descripcion in comandosVisibles]
+    return "\n".join(["<b>DockerManager</b>", *lineas, "También vale escribir «Dockers»."])
 
 
 def textoEstado(version: str, contenedores: list[dict], host: dict) -> str:

@@ -27,7 +27,7 @@ import queue
 import re
 import threading
 import time
-from typing import Any, Callable, NamedTuple, Protocol
+from typing import Any, Callable, NamedTuple, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -307,6 +307,24 @@ class ClienteTelegram:
         """
         self.llamar("answerCallbackQuery", {"callback_query_id": idPulsacion})
 
+    def publicarComandos(self, chatId: int, comandos: Sequence[tuple[str, str]]) -> None:
+        """Define los comandos que Telegram sugiere al escribir ``/`` en un chat.
+
+        Se definen por chat y no para todo el mundo: un desconocido que abra
+        el bot no debe ver qué sabe hacer.
+
+        Args:
+            chatId: Chat privado en el que se sugieren.
+            comandos: Pares (nombre sin barra, descripción).
+
+        Raises:
+            ErrorTelegram: Si el usuario aún no ha abierto el chat o no hay conexión.
+        """
+        self.llamar("setMyCommands", {
+            "commands": [{"command": nombre, "description": descripcion} for nombre, descripcion in comandos],
+            "scope": {"type": "chat", "chat_id": chatId},
+        })
+
     def confirmarActualizaciones(self, offset: int) -> None:
         """Marca como recibidos los updates anteriores a ``offset``.
 
@@ -571,11 +589,13 @@ class Receptor:
             la app estaba parada).
         reloj: Fuente de tiempo Unix (inyectable en tests).
         menu: Atiende los botones; sin él las pulsaciones se ignoran.
+        comandosVisibles: Pares (nombre, descripción) que Telegram sugiere al escribir ``/``.
     """
 
     def __init__(self, cliente: ClienteTelegram, idsPermitidos: frozenset[int], comandos: Comandos,
                  esperaSegundos: int = 30, antiguedadMaxima: float = 300.0,
-                 reloj: Callable[[], float] = time.time, menu: ManejadorPulsaciones | None = None) -> None:
+                 reloj: Callable[[], float] = time.time, menu: ManejadorPulsaciones | None = None,
+                 comandosVisibles: Sequence[tuple[str, str]] = ()) -> None:
         if "/ayuda" not in comandos:
             raise ValueError("Los comandos deben incluir /ayuda")
         self._cliente = cliente
@@ -585,6 +605,8 @@ class Receptor:
         self._antiguedadMaxima = antiguedadMaxima
         self._reloj = reloj
         self._menu = menu
+        self._comandosVisibles = comandosVisibles
+        self._sinComandosPublicados = set(idsPermitidos) if comandosVisibles else set()
         self._accionesEnCurso: set[str] = set()
         self._cerrojoAcciones = threading.Lock()
         self._offset: int | None = None
@@ -624,6 +646,8 @@ class Receptor:
             fecha = mensaje.get("date")
             if type(fecha) is not int or self._reloj() - fecha > self._antiguedadMaxima:
                 continue
+            # Al arrancar falla si el usuario aún no había abierto el chat.
+            self._publicarComandos(mensaje["from"]["id"])
             self._atender(mensaje)
 
     def iniciar(self) -> None:
@@ -640,7 +664,19 @@ class Receptor:
         if self._hilo is not None:
             self._hilo.join(timeout)
 
+    def _publicarComandos(self, idUsuario: int) -> None:
+        if idUsuario not in self._sinComandosPublicados:
+            return
+        try:
+            self._cliente.publicarComandos(idUsuario, self._comandosVisibles)
+            self._sinComandosPublicados.discard(idUsuario)
+        except ErrorTelegram as error:
+            logger.warning("Telegram: no se pudo publicar la lista de comandos (se reintenta con su próximo "
+                           "mensaje): %s", error)
+
     def _bucle(self) -> None:
+        for idUsuario in self._ids:
+            self._publicarComandos(idUsuario)
         espera = esperaMinimaErrorSegundos
         while not self._parada.is_set():
             try:
@@ -843,7 +879,8 @@ class ServicioTelegram:
 
 
 def construir(token: str, idsTexto: str, categoriasTexto: str, comandos: Comandos,
-              timeout: float, menu: ManejadorPulsaciones | None = None) -> ServicioTelegram | None:
+              timeout: float, menu: ManejadorPulsaciones | None = None,
+              comandosVisibles: Sequence[tuple[str, str]] = ()) -> ServicioTelegram | None:
     """Factory: crea el servicio a partir de la configuración, o None si queda desactivado.
 
     Cualquier dato que falte o no sea válido desactiva Telegram entero, con un
@@ -856,6 +893,7 @@ def construir(token: str, idsTexto: str, categoriasTexto: str, comandos: Comando
         comandos: Comandos de texto (ver ``Receptor``).
         timeout: Timeout de las peticiones a la Bot API.
         menu: Atiende los botones (ver ``Receptor``).
+        comandosVisibles: Comandos que Telegram sugiere al escribir ``/`` (ver ``Receptor``).
 
     Returns:
         El servicio sin arrancar, o None.
@@ -877,4 +915,5 @@ def construir(token: str, idsTexto: str, categoriasTexto: str, comandos: Comando
         logger.warning("Telegram desactivado: TELEGRAM_IDS_PERMITIDOS no contiene ningún ID")
         return None
     logger.info("Telegram activado para %d usuario(s); avisos: %s", len(ids), ", ".join(sorted(categorias)))
-    return ServicioTelegram(Notificador(cliente, ids), Receptor(cliente, ids, comandos, menu=menu), categorias)
+    receptor = Receptor(cliente, ids, comandos, menu=menu, comandosVisibles=comandosVisibles)
+    return ServicioTelegram(Notificador(cliente, ids), receptor, categorias)

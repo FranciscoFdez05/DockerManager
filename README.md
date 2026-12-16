@@ -97,7 +97,7 @@
 - New errors in the logs of running containers: at most one alert per container every 30 minutes, with the rest summed up in the next one. Detection is heuristic, so expect some false positives
 - Button menu: type `Dockers` (or `/dockers`) to list your containers, see their state, read their latest logs and failures, and start, stop or restart them. Stop and restart ask for confirmation, and container alerts carry the same buttons
 - DockerManager and its Caddy cannot be stopped from the bot, only restarted. Containers cannot be deleted from it
-- Text commands: `/estado`, `/contenedores`, `/ayuda`
+- Text commands: `/estado`, `/contenedores`, `/ayuda`. Typing `/` suggests them all, only to authorized users
 - Only the user IDs in `TELEGRAM_IDS_PERMITIDOS` receive alerts, get answers or can press buttons, and only in a private chat. Messages from anyone else are dropped without reading their text or replying
 - Long polling, no webhook: no extra port is exposed
 
