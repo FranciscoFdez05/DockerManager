@@ -28,6 +28,7 @@ import telegrama
 descripcionCategorias: dict[str, str] = {
     "sistema": "Arranque de la app",
     "contenedores": "Caída con error, OOM, unhealthy y bucle de reinicios",
+    "logs": "Errores en los logs de contenedores en marcha (máximo un aviso cada 30 min por contenedor)",
     "seguridad": "Login correcto, IP bloqueada y cambio de contraseña",
     "actualizaciones": "Versión nueva publicada y resultado de la actualización",
     "recursos": "Temperatura de CPU crítica y disco lleno",

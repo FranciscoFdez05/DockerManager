@@ -1,6 +1,6 @@
 """Registro de actividad en SQLite: quién se conecta a cada contenedor y quién usa el panel.
 
-Tres tablas en ``DATA_DIR/registro.db``:
+Cuatro tablas en ``DATA_DIR/registro.db``:
 
   - ``conexiones``: conexiones TCP vistas en cada contenedor (y en el propio
     servidor), agregadas por (contenedor, IP, puerto, dirección). Guarda la
@@ -11,6 +11,7 @@ Tres tablas en ``DATA_DIR/registro.db``:
   - ``acciones``: una fila por cada petición que cambia algo (POST, PUT,
     DELETE...) y por cada WebSocket (logs, stats, terminal). Es el histórico
     exacto de quién hizo qué y cuándo.
+  - ``eventos``: lo que les pasa a los contenedores (ver eventos.py).
 
 Las peticiones no se escriben en disco en el momento: se acumulan en memoria y
 un hilo las vuelca cada pocos segundos (``volcar``), así el middleware nunca
@@ -29,6 +30,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterable
 
 from conexiones import Conexion
+from eventos import Evento
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +86,16 @@ CREATE TABLE IF NOT EXISTS acciones (
 CREATE INDEX IF NOT EXISTS idxAccionesMomento ON acciones (momento);
 CREATE INDEX IF NOT EXISTS idxAccionesIp ON acciones (ip);
 CREATE INDEX IF NOT EXISTS idxAccionesContenedor ON acciones (contenedor);
+
+CREATE TABLE IF NOT EXISTS eventos (
+    momentoNs INTEGER NOT NULL,
+    idContenedor TEXT NOT NULL,
+    tipo TEXT NOT NULL,
+    contenedor TEXT NOT NULL,
+    stack TEXT NOT NULL,
+    codigo INTEGER,
+    PRIMARY KEY (momentoNs, idContenedor, tipo)
+) WITHOUT ROWID;
 """
 
 
@@ -293,6 +305,20 @@ class RegistroActividad:
                 )
         return len(filas)
 
+    def registrarEvento(self, evento: Evento) -> None:
+        """Guarda un evento de Docker. Si ya estaba, no hace nada.
+
+        Args:
+            evento: Evento ya traducido.
+        """
+        with self._cerrojoBd:
+            bd = self._bd()
+            with bd:
+                bd.execute(
+                    "INSERT OR IGNORE INTO eventos (momentoNs, idContenedor, tipo, contenedor, stack, codigo) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (evento.momentoNs, evento.idContenedor, evento.tipo, evento.contenedor, evento.stack, evento.codigo))
+
     def purgar(self, dias: int) -> int:
         """Borra lo que lleva más de ``dias`` sin verse. ``dias <= 0`` no borra nada.
 
@@ -300,7 +326,7 @@ class RegistroActividad:
             dias: Días de retención.
 
         Returns:
-            Filas borradas entre las tres tablas.
+            Filas borradas entre todas las tablas.
         """
         if dias <= 0:
             return 0
@@ -311,6 +337,7 @@ class RegistroActividad:
                 borradas = bd.execute("DELETE FROM conexiones WHERE ultimaVez < ?", (limite,)).rowcount
                 borradas += bd.execute("DELETE FROM peticiones WHERE ultimaVez < ?", (limite,)).rowcount
                 borradas += bd.execute("DELETE FROM acciones WHERE momento < ?", (limite,)).rowcount
+                borradas += bd.execute("DELETE FROM eventos WHERE momentoNs < ?", (int(limite * 1e9),)).rowcount
         if borradas:
             logger.info("Registro de actividad: %d filas de más de %d días borradas", borradas, dias)
         return borradas
@@ -327,7 +354,7 @@ class RegistroActividad:
             maxFilas: Tope por tabla.
 
         Returns:
-            Filas borradas entre las tres tablas.
+            Filas borradas entre todas las tablas.
         """
         if maxFilas <= 0:
             return 0
@@ -337,6 +364,10 @@ class RegistroActividad:
                 borradas = bd.execute(
                     "DELETE FROM acciones WHERE id <= "
                     "(SELECT id FROM acciones ORDER BY id DESC LIMIT 1 OFFSET ?)", (maxFilas,)).rowcount
+                borradas += bd.execute(
+                    "DELETE FROM eventos WHERE momentoNs < "
+                    "(SELECT momentoNs FROM eventos ORDER BY momentoNs DESC LIMIT 1 OFFSET ?)",
+                    (maxFilas - 1,)).rowcount
                 for tabla in ("conexiones", "peticiones"):
                     # Nombres de tabla fijos, no vienen de fuera.
                     borradas += bd.execute(
@@ -352,6 +383,25 @@ class RegistroActividad:
     def _consultar(self, sql: str, valores: list) -> list[dict]:
         with self._cerrojoBd:
             return [dict(fila) for fila in self._bd().execute(sql, valores).fetchall()]
+
+    def ultimoEvento(self) -> int | None:
+        """Momento (epoch en ns) del último evento guardado, o ``None`` si no hay."""
+        return self._consultar("SELECT MAX(momentoNs) AS ultimo FROM eventos", [])[0]["ultimo"]
+
+    def consultarEventos(self, contenedor: str | None = None, limite: int = 500) -> list[dict]:
+        """Eventos de los contenedores, los más recientes primero.
+
+        Args:
+            contenedor: Solo los de este contenedor.
+            limite: Máximo de filas (se acota a ``limiteConsultaMaximo``).
+
+        Returns:
+            Filas con ``momento`` (epoch en segundos), ``contenedor``, ``stack``, ``tipo`` y ``codigo``.
+        """
+        where, valores = _filtros({"contenedor": contenedor})
+        return self._consultar(
+            "SELECT momentoNs / 1e9 AS momento, contenedor, stack, tipo, codigo "
+            f"FROM eventos{where} ORDER BY momentoNs DESC LIMIT ?", valores + [_limite(limite)])
 
     def consultarConexiones(self, contenedor: str | None = None, ip: str | None = None,
                             direccion: str | None = None, limite: int = 500) -> list[dict]:

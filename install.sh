@@ -33,7 +33,7 @@ python3 -c "import venv" 2>/dev/null || {
 # Copiar archivos
 echo "Instalando archivos en $APP_DIR..."
 sudo mkdir -p "$APP_DIR/static"
-sudo cp main.py config.py version.py actualizacion.py limpieza.py servidor.py telegrama.py avisos.py configTelegram.py ajustes.py seguridad.py tls.py clienteDocker.py registro.py conexiones.py auditoria.py tareas.py ritmos.py procesos.py trafico.py fallos.py estadoContenedor.py requirements.txt "$APP_DIR/"
+sudo cp main.py config.py version.py actualizacion.py limpieza.py servidor.py telegrama.py menuTelegram.py avisos.py configTelegram.py ajustes.py seguridad.py tls.py clienteDocker.py registro.py conexiones.py auditoria.py tareas.py ritmos.py procesos.py trafico.py fallos.py estadoContenedor.py copias.py eventos.py seguidorLogs.py requirements.txt "$APP_DIR/"
 [ -f "$APP_DIR/config.ini" ] || sudo cp config.ini "$APP_DIR/"
 sudo cp -r static/. "$APP_DIR/static/"
 sudo chown -R "$CURRENT_USER:$CURRENT_USER" "$APP_DIR"

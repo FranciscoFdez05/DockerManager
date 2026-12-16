@@ -6,6 +6,7 @@ clave)`` inyectada. Así la lógica se prueba sin red ni Docker.
 
 Fuentes de avisos:
   - contenedores: eventos de Docker (caída con error, OOM, unhealthy, bucle de reinicios).
+  - logs: errores nuevos en los logs de los contenedores en marcha (heurística de fallos.py).
   - recursos: temperatura de CPU y disco, con histéresis para no avisar en cada oscilación.
   - actualizaciones: versión nueva publicada y resultado del vigilante del host.
   - seguridad y sistema: textos que main.py envía desde los endpoints y al arrancar.
@@ -19,12 +20,16 @@ import time
 from collections import deque
 from typing import Any, Callable, Iterable
 
-from telegrama import escapar
+import docker.errors
+
+import fallos
+from telegrama import Comandos, Respuesta, Teclado, bloquePre, escapar
 
 logger = logging.getLogger(__name__)
 
-Avisar = Callable[[str, str, str | None], object]
+Avisar = Callable[..., object]  # avisar(categoria, texto, clave[, teclado])
 Aviso = tuple[str, str]  # (clave de deduplicación, texto)
+AvisoConBotones = tuple[str, str, Teclado]
 
 # Un «die» a menos de esto de un «kill»/«stop» es una parada pedida (docker
 # stop, restart, compose down): no es una caída.
@@ -33,6 +38,11 @@ margenTemperatura = 5.0
 margenDisco = 5.0
 maxContenedoresListados = 60
 maxCaracteresDetalle = 500
+# Un servicio que falla sin parar no debe llenar el chat: se acumula y se resume.
+esperaAvisoLogsSegundos = 1800.0
+# Con ``since`` a secas Docker recorre el log entero, que puede ocupar gigas.
+maxLineasLogsPorPasada = 500
+lineasErrorPorAviso = 5
 
 
 # ── Contenedores ──────────────────────────────────────────────────────────────
@@ -131,6 +141,85 @@ class ProcesadorEventosDocker:
                 caidas.popleft()
             if not caidas:
                 del self._caidas[clave]
+
+
+# ── Errores en los logs ───────────────────────────────────────────────────────
+class _ErroresPendientes:
+    """Errores de un contenedor vistos desde su último aviso."""
+
+    def __init__(self) -> None:
+        self.total = 0
+        self.ultimos: deque[str] = deque(maxlen=lineasErrorPorAviso)
+        self.avisadoEn = float("-inf")
+        self.falloRegistrado = False
+
+
+class VigilanteLogs:
+    """Avisa de errores nuevos en los logs de los contenedores en marcha.
+
+    Solo mira lo escrito desde la pasada anterior. Tras avisar de un
+    contenedor, sus errores se acumulan durante ``espera`` y se envían juntos.
+
+    Args:
+        obtenerCliente: Devuelve el cliente de Docker compartido.
+        tecladoAviso: Crea los botones del aviso a partir del ID del contenedor.
+        espera: Segundos mínimos entre dos avisos del mismo contenedor.
+        reloj: Fuente de tiempo Unix, la misma que usa Docker en los logs (inyectable en tests).
+    """
+
+    def __init__(self, obtenerCliente: Callable[[], Any], tecladoAviso: Callable[[str], Teclado],
+                 espera: float = esperaAvisoLogsSegundos, reloj: Callable[[], float] = time.time) -> None:
+        self._obtenerCliente = obtenerCliente
+        self._tecladoAviso = tecladoAviso
+        self._espera = espera
+        self._reloj = reloj
+        # Lo anterior al arranque no se avisa: ya pasó.
+        self._ultimaPasada = reloj()
+        self._pendientes: dict[str, _ErroresPendientes] = {}
+
+    def comprobar(self) -> list[AvisoConBotones]:
+        """Lee los logs nuevos y devuelve los avisos que tocan."""
+        inicio = self._reloj()
+        api = self._obtenerCliente().api
+        enMarcha = {c["Id"]: (c.get("Names") or [c["Id"][:12]])[0].lstrip("/")
+                    for c in api.containers() if c.get("State") == "running"}
+        # Acota la memoria: fuera los que ya no están.
+        self._pendientes = {i: p for i, p in self._pendientes.items() if i in enMarcha}
+        avisos: list[AvisoConBotones] = []
+        for idContenedor, nombre in enMarcha.items():
+            pendientes = self._pendientes.setdefault(idContenedor, _ErroresPendientes())
+            self._leer(api, idContenedor, nombre, pendientes)
+            if pendientes.total and inicio - pendientes.avisadoEn >= self._espera:
+                avisos.append(self._aviso(idContenedor, nombre, pendientes))
+                pendientes.total = 0
+                pendientes.ultimos.clear()
+                pendientes.avisadoEn = inicio
+        self._ultimaPasada = inicio
+        return avisos
+
+    def _leer(self, api: Any, idContenedor: str, nombre: str, pendientes: _ErroresPendientes) -> None:
+        try:
+            texto = api.logs(idContenedor, stream=False, timestamps=True, since=self._ultimaPasada,
+                             tail=maxLineasLogsPorPasada).decode("utf-8", errors="replace")
+        except (docker.errors.DockerException, OSError) as error:
+            # Hay drivers de log que no se pueden leer: una línea por
+            # contenedor basta, y los demás se siguen mirando.
+            if not pendientes.falloRegistrado:
+                logger.warning("No se pueden vigilar los logs de %s: %s", nombre, error)
+                pendientes.falloRegistrado = True
+            return
+        pendientes.falloRegistrado = False
+        for linea in fallos.filtrarFallos(texto.split("\n")):
+            pendientes.total += 1
+            # Sin la marca de tiempo de Docker, que en el móvil ocupa media línea.
+            pendientes.ultimos.append(linea.partition(" ")[2])
+
+    def _aviso(self, idContenedor: str, nombre: str, pendientes: _ErroresPendientes) -> AvisoConBotones:
+        cantidad = "1 línea" if pendientes.total == 1 else f"{pendientes.total} líneas"
+        return (f"logs:{idContenedor}",
+                f"<b>Errores en los logs</b>\n<code>{escapar(nombre)}</code>: {cantidad} de error.\n"
+                f"{bloquePre(list(pendientes.ultimos), limite=1500)}",
+                self._tecladoAviso(idContenedor))
 
 
 # ── Recursos del host ─────────────────────────────────────────────────────────
@@ -333,10 +422,11 @@ def textoConfiguracionInicial(ip: str) -> str:
     return f"<b>Configuración inicial</b>\nSe ha creado el usuario de DockerManager desde <code>{escapar(ip)}</code>."
 
 
-# ── Comandos de solo lectura ──────────────────────────────────────────────────
+# ── Comandos ──────────────────────────────────────────────────────────────────
 def textoAyuda() -> str:
     """Respuesta a /ayuda, /start y a cualquier comando desconocido."""
     return ("<b>DockerManager</b>\n"
+            "/dockers - gestionar los contenedores con botones (también vale escribir «Dockers»)\n"
             "/estado - resumen del servidor y de los contenedores\n"
             "/contenedores - lista de contenedores y su estado\n"
             "/ayuda - esta ayuda")
@@ -395,24 +485,28 @@ def textoContenedores(contenedores: list[dict]) -> str:
 
 
 def crearComandos(version: str, listarContenedores: Callable[[], list[dict]],
-                  leerHost: Callable[[], dict]) -> dict[str, Callable[[], str]]:
-    """Construye el mapa de comandos de solo lectura para ``telegrama.Receptor``.
+                  leerHost: Callable[[], dict], menuDockers: Callable[[], Respuesta] | None = None) -> Comandos:
+    """Construye el mapa de comandos para ``telegrama.Receptor``.
 
     Args:
         version: Versión de la app.
         listarContenedores: Devuelve la lista de contenedores (formato de /api/containers).
         leerHost: Devuelve las métricas del host (formato de /api/system/host).
+        menuDockers: Devuelve la primera pantalla del menú de contenedores.
 
     Returns:
         ``{"/comando": función}``.
     """
-    return {
+    comandos: Comandos = {
         "/start": textoAyuda,
         "/ayuda": textoAyuda,
         "/help": textoAyuda,
         "/estado": lambda: textoEstado(version, listarContenedores(), leerHost()),
         "/contenedores": lambda: textoContenedores(listarContenedores()),
     }
+    if menuDockers is not None:
+        comandos.update(dict.fromkeys(("dockers", "/dockers", "docker", "/docker"), menuDockers))
+    return comandos
 
 
 # ── Hilos de vigilancia ───────────────────────────────────────────────────────
@@ -420,7 +514,7 @@ class Vigilancia:
     """Hilos que alimentan los avisos: eventos de Docker y comprobaciones periódicas.
 
     Args:
-        avisar: ``avisar(categoria, texto, clave)``.
+        avisar: ``avisar(categoria, texto, clave)``, con un cuarto argumento si el aviso lleva botones.
         intervalo: Segundos entre comprobaciones periódicas.
         esperaReintento: Segundos antes de reconectar con Docker tras un corte.
     """
@@ -429,16 +523,26 @@ class Vigilancia:
         self._avisar = avisar
         self._intervalo = intervalo
         self._esperaReintento = esperaReintento
-        self._comprobaciones: list[tuple[str, Callable[[], list[Aviso]]]] = []
+        self._comprobaciones: list[tuple[str, Callable[[], list[Aviso] | list[AvisoConBotones]]]] = []
         self._eventos: tuple[Callable[[], Iterable[dict]], ProcesadorEventosDocker] | None = None
+        self._tecladoAviso: Callable[[str], Teclado] | None = None
         self._parada = threading.Event()
 
     def vigilarEventos(self, obtenerEventos: Callable[[], Iterable[dict]],
-                       procesador: ProcesadorEventosDocker) -> None:
-        """Registra el flujo de eventos de Docker (categoría «contenedores»)."""
-        self._eventos = (obtenerEventos, procesador)
+                       procesador: ProcesadorEventosDocker,
+                       tecladoAviso: Callable[[str], Teclado] | None = None) -> None:
+        """Registra el flujo de eventos de Docker (categoría «contenedores»).
 
-    def comprobarPeriodicamente(self, categoria: str, comprobar: Callable[[], list[Aviso]]) -> None:
+        Args:
+            obtenerEventos: Abre el flujo de eventos.
+            procesador: Decide qué eventos se avisan.
+            tecladoAviso: Crea los botones del aviso a partir del ID del contenedor.
+        """
+        self._eventos = (obtenerEventos, procesador)
+        self._tecladoAviso = tecladoAviso
+
+    def comprobarPeriodicamente(self, categoria: str,
+                                comprobar: Callable[[], list[Aviso] | list[AvisoConBotones]]) -> None:
         """Registra una comprobación periódica."""
         self._comprobaciones.append((categoria, comprobar))
 
@@ -446,8 +550,8 @@ class Vigilancia:
         """Una pasada de todas las comprobaciones periódicas."""
         for categoria, comprobar in self._comprobaciones:
             try:
-                for clave, texto in comprobar():
-                    self._avisar(categoria, texto, clave)
+                for clave, texto, *teclado in comprobar():
+                    self._avisar(categoria, texto, clave, *teclado)
             except Exception:
                 # Un sensor ilegible o GitHub caído no debe parar la vigilancia del resto.
                 logger.exception("Fallo en la comprobación periódica de %s", categoria)
@@ -463,6 +567,10 @@ class Vigilancia:
         """Pide a los hilos que terminen."""
         self._parada.set()
 
+    def _botonesDe(self, evento: dict) -> tuple[Teclado, ...]:
+        idContenedor = str((evento.get("Actor") or {}).get("ID") or evento.get("id") or "")
+        return (self._tecladoAviso(idContenedor),) if self._tecladoAviso and idContenedor else ()
+
     def _buclePeriodico(self) -> None:
         while not self._parada.is_set():
             self.ejecutarComprobaciones()
@@ -477,7 +585,7 @@ class Vigilancia:
                         return
                     aviso = procesador.procesar(evento)
                     if aviso:
-                        self._avisar("contenedores", aviso[1], aviso[0])
+                        self._avisar("contenedores", aviso[1], aviso[0], *self._botonesDe(evento))
             except Exception as error:
                 # El flujo se corta si el daemon de Docker se reinicia; la
                 # librería puede lanzar errores de docker, requests o socket.

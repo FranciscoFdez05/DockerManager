@@ -1,20 +1,23 @@
-"""Conexión con Telegram: avisos salientes y comandos de solo lectura.
+"""Conexión con Telegram: avisos salientes, comandos y botones.
 
 Decisiones de seguridad:
   - El token y los IDs autorizados solo llegan por variables de entorno (.env),
     nunca por config.ini, que se publica en el repositorio.
   - Se usa long-polling (getUpdates) en vez de webhook: no hay que exponer
     ningún puerto ni aceptar conexiones entrantes de Internet.
-  - Un update solo se procesa si es un mensaje de chat privado cuyo remitente
-    está en la lista blanca. Lo demás se descarta sin leer el texto y sin
+  - Un update solo se procesa si es un mensaje o una pulsación de botón en un
+    chat privado cuyo remitente está en la lista blanca. Lo demás se descarta sin leer el texto y sin
     responder: contestar confirmaría a un desconocido que el bot está vivo.
   - Configuración incompleta o mal escrita = Telegram desactivado (falla en
     cerrado), nunca «aceptar a cualquiera».
   - El token va en la URL de la API; los errores que se registran nunca la
     incluyen.
+  - Antes de ejecutar un botón que cambia algo se confirma su update. Si no, al
+    reiniciar el propio DockerManager Telegram lo entregaría de nuevo al
+    arrancar y entraría en un bucle de reinicios.
 
 Este módulo solo sabe hablar con Telegram. Qué se avisa y qué responden los
-comandos lo decide avisos.py.
+comandos lo decide avisos.py; el menú de botones, menuTelegram.py.
 """
 
 import html
@@ -24,7 +27,7 @@ import queue
 import re
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -47,10 +50,42 @@ esperaMaximaErrorSegundos = 300
 intervaloRegistroDescartadosSegundos = 60
 # Long-polling (30 s) más el timeout de la petición, con margen.
 esperaRelevoSegundos = 50
+# Cada acción de un botón ocupa un hilo mientras Docker responde.
+maxAccionesSimultaneas = 5
 
-categoriasValidas = frozenset({"sistema", "contenedores", "seguridad", "actualizaciones", "recursos"})
+# Tipos de update que se piden. Telegram ni siquiera envía los demás.
+tiposActualizacion = ["message", "callback_query"]
+# Un botón con este prefijo abre un mensaje nuevo en vez de editar el suyo.
+prefijoMensajeNuevo = "+"
+maxCaracteresLinea = 300
 
-Comandos = dict[str, Callable[[], str]]
+categoriasValidas = frozenset({"sistema", "contenedores", "seguridad", "actualizaciones", "recursos", "logs"})
+
+Boton = tuple[str, str]  # (texto, dato que devuelve Telegram al pulsarlo; 64 bytes como máximo)
+Teclado = list[list[Boton]]  # filas de botones
+
+
+class Respuesta(NamedTuple):
+    """Mensaje HTML con sus botones."""
+
+    texto: str
+    teclado: Teclado
+
+
+Comandos = dict[str, Callable[[], str | Respuesta]]
+
+
+class ManejadorPulsaciones(Protocol):
+    """Lo que ``Receptor`` necesita del menú de botones."""
+
+    def esAccion(self, datos: str) -> bool:
+        """Si el botón cambia algo (y no solo consulta)."""
+
+    def textoEnCurso(self, datos: str) -> str:
+        """Texto mostrado mientras se ejecuta una acción."""
+
+    def atender(self, datos: str) -> Respuesta:
+        """Ejecuta lo que pide el botón y devuelve la pantalla resultante."""
 
 
 class ErrorTelegram(Exception):
@@ -150,6 +185,43 @@ def recortar(texto: str, limite: int = maxCaracteres) -> str:
     return texto[:corte] + marca
 
 
+def _longitudTelegram(texto: str) -> int:
+    # Telegram cuenta unidades UTF-16, no caracteres.
+    return len(texto.encode("utf-16-le", errors="replace")) // 2
+
+
+def bloquePre(lineas: list[str], limite: int = 3000) -> str:
+    """Monta un bloque ``<pre>`` con las últimas líneas que caben.
+
+    El bloque ocupa varias líneas, así que ``recortar`` lo dejaría sin cerrar
+    y Telegram rechazaría el mensaje: hay que ajustarlo antes de montarlo.
+
+    Args:
+        lineas: Líneas sin escapar, de la más antigua a la más reciente.
+        limite: Longitud máxima del contenido.
+
+    Returns:
+        El HTML del bloque. Si no cabe todo se descartan las más antiguas.
+    """
+    elegidas: list[str] = []
+    ocupado = 0
+    for linea in reversed(lineas):
+        limpia = "".join(c for c in linea.replace("\t", "    ") if c.isprintable())
+        if len(limpia) > maxCaracteresLinea:
+            limpia = limpia[:maxCaracteresLinea] + "..."
+        escapada = escapar(limpia)
+        ocupado += _longitudTelegram(escapada) + 1
+        if ocupado > limite and elegidas:
+            break
+        elegidas.append(escapada)
+    return "<pre>" + "\n".join(reversed(elegidas)) + "</pre>"
+
+
+def _marcado(teclado: Teclado) -> dict[str, Any]:
+    return {"inline_keyboard": [[{"text": texto, "callback_data": datos} for texto, datos in fila]
+                                for fila in teclado]}
+
+
 class ClienteTelegram:
     """Adapter mínimo sobre la Bot API con urllib.
 
@@ -206,18 +278,58 @@ class ClienteTelegram:
             raise ErrorTelegram(f"{metodo}: Telegram respondió un error ({self._ocultar(descripcion)})")
         return cuerpo.get("result")
 
-    def enviarMensaje(self, chatId: int, texto: str) -> None:
-        """Envía un mensaje HTML a un chat.
+    def enviarMensaje(self, chatId: int, texto: str, teclado: Teclado | None = None) -> None:
+        """Envía un mensaje HTML a un chat, con botones si se indican.
 
         Raises:
             ErrorTelegram: Si el envío falla.
         """
-        self.llamar("sendMessage", {
+        self.llamar("sendMessage", self._datosMensaje(chatId, texto, teclado))
+
+    def editarMensaje(self, chatId: int, idMensaje: int, texto: str, teclado: Teclado | None = None) -> None:
+        """Sustituye el texto y los botones de un mensaje del bot.
+
+        Raises:
+            ErrorTelegram: Si Telegram rechaza la edición.
+        """
+        try:
+            self.llamar("editMessageText", {**self._datosMensaje(chatId, texto, teclado), "message_id": idMensaje})
+        except ErrorTelegram as error:
+            # Pulsar «Actualizar» sin que haya cambiado nada no es un fallo.
+            if "message is not modified" not in str(error):
+                raise
+
+    def responderPulsacion(self, idPulsacion: str) -> None:
+        """Da por recibida una pulsación (quita el indicador de carga del botón).
+
+        Raises:
+            ErrorTelegram: Si la pulsación ha caducado o no hay conexión.
+        """
+        self.llamar("answerCallbackQuery", {"callback_query_id": idPulsacion})
+
+    def confirmarActualizaciones(self, offset: int) -> None:
+        """Marca como recibidos los updates anteriores a ``offset``.
+
+        Solo se puede llamar desde el hilo de recepción: dos ``getUpdates`` a
+        la vez dan HTTP 409. Los posteriores no se pierden.
+
+        Raises:
+            ErrorTelegram: Si la petición falla.
+        """
+        self.llamar("getUpdates", {"offset": offset, "timeout": 0, "limit": 1,
+                                   "allowed_updates": tiposActualizacion})
+
+    @staticmethod
+    def _datosMensaje(chatId: int, texto: str, teclado: Teclado | None) -> dict[str, Any]:
+        datos: dict[str, Any] = {
             "chat_id": chatId,
             "text": recortar(texto),
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
-        })
+        }
+        if teclado:
+            datos["reply_markup"] = _marcado(teclado)
+        return datos
 
     def obtenerBot(self) -> str:
         """Comprueba el token con ``getMe``.
@@ -234,7 +346,7 @@ class ClienteTelegram:
         return str(resultado.get("username") or "")
 
     def obtenerActualizaciones(self, offset: int | None, esperaSegundos: int) -> list[dict]:
-        """Long-polling de mensajes nuevos.
+        """Long-polling de mensajes y pulsaciones nuevos.
 
         Args:
             offset: ID del primer update que interesa; confirma los anteriores.
@@ -249,7 +361,7 @@ class ClienteTelegram:
         datos: dict[str, Any] = {
             "timeout": esperaSegundos,
             "limit": maxActualizacionesPorPeticion,
-            "allowed_updates": ["message"],
+            "allowed_updates": tiposActualizacion,
         }
         if offset is not None:
             datos["offset"] = offset
@@ -295,7 +407,7 @@ class Notificador:
                  reloj: Callable[[], float] = time.monotonic) -> None:
         self._cliente = cliente
         self._destinatarios = destinatarios
-        self._cola: queue.Queue[str] = queue.Queue(maxsize=maxCola)
+        self._cola: queue.Queue[tuple] = queue.Queue(maxsize=maxCola)
         self._ventana = ventanaDuplicados
         self._intervalo = intervaloEnvio
         self._reloj = reloj
@@ -305,12 +417,13 @@ class Notificador:
         self._parada = threading.Event()
         self._hilo: threading.Thread | None = None
 
-    def notificar(self, texto: str, clave: str | None = None) -> bool:
+    def notificar(self, texto: str, clave: str | None = None, teclado: Teclado | None = None) -> bool:
         """Encola un aviso sin bloquear.
 
         Args:
             texto: Mensaje HTML (los valores dinámicos ya escapados con ``escapar``).
             clave: Identifica avisos equivalentes para no repetirlos; por defecto el propio texto.
+            teclado: Botones que acompañan al aviso.
 
         Returns:
             True si se encoló; False si era un duplicado o la cola estaba llena.
@@ -322,7 +435,7 @@ class Notificador:
             if clave in self._recientes:
                 return False
             try:
-                self._cola.put_nowait(texto)
+                self._cola.put_nowait((texto, teclado) if teclado else (texto,))
             except queue.Full:
                 self._descartados += 1
                 return False
@@ -339,7 +452,7 @@ class Notificador:
             True si había un aviso; False si la cola seguía vacía.
         """
         try:
-            texto = self._cola.get(timeout=espera)
+            texto, *extra = self._cola.get(timeout=espera)
         except queue.Empty:
             return False
         with self._cerrojo:
@@ -347,7 +460,7 @@ class Notificador:
         if descartados:
             texto += f"\n\n<i>{descartados} avisos descartados por exceso de mensajes.</i>"
         for chatId in self._destinatarios:
-            self._enviarA(chatId, texto)
+            self._enviarA(chatId, texto, *extra)
         return True
 
     def iniciar(self) -> None:
@@ -369,9 +482,9 @@ class Notificador:
         while self.enviarSiguiente(espera=0):
             pass
 
-    def _enviarA(self, chatId: int, texto: str) -> None:
+    def _enviarA(self, chatId: int, *mensaje: Any) -> None:
         try:
-            self._cliente.enviarMensaje(chatId, texto)
+            self._cliente.enviarMensaje(chatId, *mensaje)
             return
         except ErrorTelegram as error:
             if not error.reintentarEn or error.reintentarEn > maxEsperaReintentoSegundos:
@@ -379,7 +492,7 @@ class Notificador:
                 return
             self._parada.wait(error.reintentarEn)
         try:
-            self._cliente.enviarMensaje(chatId, texto)
+            self._cliente.enviarMensaje(chatId, *mensaje)
         except ErrorTelegram as error:
             logger.warning("No se pudo enviar un aviso por Telegram tras reintentar: %s", error)
 
@@ -400,21 +513,41 @@ def mensajeAutorizado(actualizacion: dict, idsPermitidos: frozenset[int]) -> dic
     mensaje = actualizacion.get("message")
     if not isinstance(mensaje, dict):
         return None
-    remitente = mensaje.get("from")
-    if not isinstance(remitente, dict):
+    return mensaje if _remitenteAutorizado(mensaje.get("from"), mensaje.get("chat"), idsPermitidos) else None
+
+
+def pulsacionAutorizada(actualizacion: dict, idsPermitidos: frozenset[int]) -> dict | None:
+    """Devuelve la pulsación de un botón solo si es de un usuario autorizado en su chat privado.
+
+    Args:
+        actualizacion: Update tal como lo devuelve ``getUpdates``.
+        idsPermitidos: Lista blanca de IDs de usuario.
+
+    Returns:
+        El ``callback_query``, o None si hay que descartarlo.
+    """
+    pulsacion = actualizacion.get("callback_query")
+    if not isinstance(pulsacion, dict):
         return None
+    mensaje = pulsacion.get("message")
+    if not isinstance(mensaje, dict):
+        return None
+    # Quien pulsa es el «from» de la pulsación; el del mensaje es el propio bot.
+    return pulsacion if _remitenteAutorizado(pulsacion.get("from"), mensaje.get("chat"), idsPermitidos) else None
+
+
+def _remitenteAutorizado(remitente: Any, chat: Any, idsPermitidos: frozenset[int]) -> bool:
+    if not isinstance(remitente, dict):
+        return False
     idRemitente = remitente.get("id")
     # type() y no isinstance(): True es un int y valdría como ID 1.
     if type(idRemitente) is not int or idRemitente not in idsPermitidos:
-        return None
+        return False
     if remitente.get("is_bot"):
-        return None
-    chat = mensaje.get("chat")
+        return False
     # Solo chat privado con el propio usuario: en un grupo responderíamos
     # delante de todos los miembros.
-    if not isinstance(chat, dict) or chat.get("type") != "private" or chat.get("id") != idRemitente:
-        return None
-    return mensaje
+    return isinstance(chat, dict) and chat.get("type") == "private" and chat.get("id") == idRemitente
 
 
 def extraerComando(texto: str) -> str:
@@ -426,22 +559,23 @@ def extraerComando(texto: str) -> str:
 
 
 class Receptor:
-    """Recibe mensajes por long-polling y responde a los comandos autorizados.
+    """Recibe mensajes y pulsaciones por long-polling y atiende los autorizados.
 
     Args:
         cliente: Cliente de la Bot API.
         idsPermitidos: Lista blanca de IDs de usuario.
-        comandos: ``{"/comando": función sin argumentos que devuelve el texto HTML}``.
+        comandos: ``{"/comando": función sin argumentos}``, que devuelve el texto HTML o una ``Respuesta``.
             Debe incluir ``"/ayuda"``, que responde a los comandos desconocidos.
         esperaSegundos: Duración del long-polling.
         antiguedadMaxima: Los mensajes más viejos se ignoran (enviados mientras
             la app estaba parada).
         reloj: Fuente de tiempo Unix (inyectable en tests).
+        menu: Atiende los botones; sin él las pulsaciones se ignoran.
     """
 
     def __init__(self, cliente: ClienteTelegram, idsPermitidos: frozenset[int], comandos: Comandos,
                  esperaSegundos: int = 30, antiguedadMaxima: float = 300.0,
-                 reloj: Callable[[], float] = time.time) -> None:
+                 reloj: Callable[[], float] = time.time, menu: ManejadorPulsaciones | None = None) -> None:
         if "/ayuda" not in comandos:
             raise ValueError("Los comandos deben incluir /ayuda")
         self._cliente = cliente
@@ -450,6 +584,9 @@ class Receptor:
         self._espera = esperaSegundos
         self._antiguedadMaxima = antiguedadMaxima
         self._reloj = reloj
+        self._menu = menu
+        self._accionesEnCurso: set[str] = set()
+        self._cerrojoAcciones = threading.Lock()
         self._offset: int | None = None
         self._descartados = 0
         self._ultimoRegistro = 0.0
@@ -476,6 +613,10 @@ class Receptor:
             idActualizacion = actualizacion.get("update_id")
             if type(idActualizacion) is int:
                 self._offset = max(self._offset or 0, idActualizacion + 1)
+            pulsacion = pulsacionAutorizada(actualizacion, self._ids)
+            if pulsacion is not None:
+                self._atenderPulsacion(pulsacion)
+                continue
             mensaje = mensajeAutorizado(actualizacion, self._ids)
             if mensaje is None:
                 self._registrarDescartado(actualizacion)
@@ -530,10 +671,81 @@ class Receptor:
             # registra y se contesta, pero no puede tumbar el hilo de recepción.
             logger.exception("Fallo al responder al comando de Telegram %s", comando)
             respuesta = "No se pudo obtener la información. Revisa los logs de DockerManager."
+        argumentos = respuesta if isinstance(respuesta, Respuesta) else (respuesta,)
+        self._responder(self._cliente.enviarMensaje, mensaje["chat"]["id"], *argumentos)
+
+    @staticmethod
+    def _responder(metodo: Callable[..., None], *argumentos: Any) -> None:
         try:
-            self._cliente.enviarMensaje(mensaje["chat"]["id"], respuesta)
+            metodo(*argumentos)
         except ErrorTelegram as error:
             logger.warning("No se pudo responder por Telegram: %s", error)
+
+    def _atenderPulsacion(self, pulsacion: dict) -> None:
+        datos = pulsacion.get("data")
+        idMensaje = pulsacion["message"].get("message_id")
+        if self._menu is None or not isinstance(datos, str) or type(idMensaje) is not int:
+            return
+        try:
+            # Telegram rechaza las pulsaciones caducadas (hechas con la app
+            # parada): si no la acepta, no se ejecuta nada.
+            self._cliente.responderPulsacion(pulsacion.get("id"))
+        except ErrorTelegram as error:
+            logger.warning("Telegram: pulsación ignorada: %s", error)
+            return
+        chatId = pulsacion["from"]["id"]
+        enMensajeNuevo = datos.startswith(prefijoMensajeNuevo)
+        datos = datos.removeprefix(prefijoMensajeNuevo)
+        if self._menu.esAccion(datos):
+            self._iniciarAccion(chatId, idMensaje, datos)
+            return
+        pantalla = self._resolver(datos)
+        if enMensajeNuevo:
+            self._responder(self._cliente.enviarMensaje, chatId, *pantalla)
+        else:
+            self._responder(self._cliente.editarMensaje, chatId, idMensaje, *pantalla)
+
+    def _iniciarAccion(self, chatId: int, idMensaje: int, datos: str) -> None:
+        # En su propio hilo: Docker puede tardar y el bot debe seguir atendiendo.
+        with self._cerrojoAcciones:
+            # El doble toque de un botón no debe reiniciar dos veces.
+            if datos in self._accionesEnCurso or len(self._accionesEnCurso) >= maxAccionesSimultaneas:
+                return
+            self._accionesEnCurso.add(datos)
+        try:
+            if self._offset is not None:
+                self._cliente.confirmarActualizaciones(self._offset)
+        except ErrorTelegram as error:
+            self._terminarAccion(datos)
+            logger.warning("Telegram: acción %s no ejecutada, no se pudo confirmar la pulsación: %s", datos, error)
+            self._responder(self._cliente.editarMensaje, chatId, idMensaje,
+                            "No se ha hecho nada: falló la conexión con Telegram. Vuelve a intentarlo.")
+            return
+        # WARNING porque es el nivel que se ve sin configurar logging: tiene
+        # que quedar rastro de quién apagó o reinició un contenedor.
+        logger.warning("Telegram: el usuario %d ejecuta %s", chatId, datos)
+        self._responder(self._cliente.editarMensaje, chatId, idMensaje, self._menu.textoEnCurso(datos))
+        threading.Thread(target=self._ejecutarAccion, args=(chatId, idMensaje, datos),
+                         name="telegram-accion", daemon=True).start()
+
+    def _ejecutarAccion(self, chatId: int, idMensaje: int, datos: str) -> None:
+        try:
+            pantalla = self._resolver(datos)
+        finally:
+            self._terminarAccion(datos)
+        self._responder(self._cliente.editarMensaje, chatId, idMensaje, *pantalla)
+
+    def _terminarAccion(self, datos: str) -> None:
+        with self._cerrojoAcciones:
+            self._accionesEnCurso.discard(datos)
+
+    def _resolver(self, datos: str) -> Respuesta:
+        try:
+            return self._menu.atender(datos)
+        except Exception:
+            # Igual que en los comandos: un fallo no puede tumbar el hilo.
+            logger.exception("Fallo al atender el botón de Telegram %s", datos)
+            return Respuesta("No se pudo completar. Revisa los logs de DockerManager.", [])
 
     def _registrarDescartado(self, actualizacion: dict) -> None:
         # Se registra el ID (ayuda a configurar el propio) pero nunca el
@@ -543,7 +755,7 @@ class Receptor:
         ahora = self._reloj()
         if ahora - self._ultimoRegistro < intervaloRegistroDescartadosSegundos:
             return
-        mensaje = actualizacion.get("message")
+        mensaje = actualizacion.get("message") or actualizacion.get("callback_query")
         remitente = mensaje.get("from") if isinstance(mensaje, dict) else None
         idRemitente = remitente.get("id") if isinstance(remitente, dict) else None
         logger.warning("Telegram: %d mensajes descartados de remitentes no autorizados (último ID: %s)",
@@ -570,20 +782,21 @@ class ServicioTelegram:
         """Indica si una categoría de avisos está activada."""
         return categoria in self._categorias
 
-    def avisar(self, categoria: str, texto: str, clave: str | None = None) -> bool:
+    def avisar(self, categoria: str, texto: str, clave: str | None = None, teclado: Teclado | None = None) -> bool:
         """Encola un aviso si su categoría está activada.
 
         Args:
             categoria: Una de ``categoriasValidas``.
             texto: Mensaje HTML con los valores dinámicos escapados.
             clave: Clave de deduplicación (ver ``Notificador.notificar``).
+            teclado: Botones que acompañan al aviso.
 
         Returns:
             True si se encoló.
         """
         if not self.acepta(categoria):
             return False
-        return self._notificador.notificar(texto, clave)
+        return self._notificador.notificar(texto, clave, teclado)
 
     def enviarPrueba(self, texto: str) -> bool:
         """Encola un mensaje de prueba sin filtrar por categoría.
@@ -630,7 +843,7 @@ class ServicioTelegram:
 
 
 def construir(token: str, idsTexto: str, categoriasTexto: str, comandos: Comandos,
-              timeout: float) -> ServicioTelegram | None:
+              timeout: float, menu: ManejadorPulsaciones | None = None) -> ServicioTelegram | None:
     """Factory: crea el servicio a partir de la configuración, o None si queda desactivado.
 
     Cualquier dato que falte o no sea válido desactiva Telegram entero, con un
@@ -640,8 +853,9 @@ def construir(token: str, idsTexto: str, categoriasTexto: str, comandos: Comando
         token: Valor de ``TELEGRAM_BOT_TOKEN``.
         idsTexto: Valor de ``TELEGRAM_IDS_PERMITIDOS``.
         categoriasTexto: ``[telegram] notificar`` de config.ini.
-        comandos: Comandos de solo lectura (ver ``Receptor``).
+        comandos: Comandos de texto (ver ``Receptor``).
         timeout: Timeout de las peticiones a la Bot API.
+        menu: Atiende los botones (ver ``Receptor``).
 
     Returns:
         El servicio sin arrancar, o None.
@@ -663,4 +877,4 @@ def construir(token: str, idsTexto: str, categoriasTexto: str, comandos: Comando
         logger.warning("Telegram desactivado: TELEGRAM_IDS_PERMITIDOS no contiene ningún ID")
         return None
     logger.info("Telegram activado para %d usuario(s); avisos: %s", len(ids), ", ".join(sorted(categorias)))
-    return ServicioTelegram(Notificador(cliente, ids), Receptor(cliente, ids, comandos), categorias)
+    return ServicioTelegram(Notificador(cliente, ids), Receptor(cliente, ids, comandos, menu=menu), categorias)

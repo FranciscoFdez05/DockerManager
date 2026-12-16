@@ -83,8 +83,11 @@ const VIEWS = {
   redes: { title: 'Redes', desc: 'Redes definidas en Docker', refresh: loadAll },
   servidor: { title: 'Servidor', desc: 'CPU, memoria, disco y temperaturas en vivo', open: openServer, close: closeServer, refresh: loadServerMetrics },
   actividad: { title: 'Actividad', desc: 'Procesos, conexiones abiertas y tráfico en tiempo real', open: openActivity, close: closeActivity, refresh: () => loadActivity(true) },
+  eventos: { title: 'Eventos', desc: 'Qué les ha pasado a los contenedores y cuándo', open: openEvents, close: closeEvents, refresh: loadEvents },
+  registros: { title: 'Registros', desc: 'Logs en vivo de varios contenedores a la vez', open: openFeed, close: closeFeed, refresh: openFeed },
   conexiones: { title: 'Conexiones', desc: 'Historial de quién se conecta a cada contenedor y al panel', open: openConnections, refresh: loadConnections },
   sistema: { title: 'Sistema', desc: 'Información de Docker y del host', open: openSystemInfo, refresh: openSystemInfo },
+  copias: { title: 'Copias', desc: 'Descarga en este equipo las carpetas importantes de los contenedores', open: openCopies, refresh: openCopies },
   limpieza: { title: 'Limpieza', desc: 'Imágenes y volúmenes que no usa ningún contenedor', open: openCleanup, refresh: loadCleanup },
 };
 let currentView = null;
@@ -1200,7 +1203,7 @@ function settingsAlerts(d) {
       placeholder="123456789:AA…" aria-label="Token del bot">`;
   }
 
-  const idsList = t.ids.length ? `Reciben avisos y pueden usar comandos: ${t.ids.map(i => `<code>${esc(i)}</code>`).join(', ')}.` : '';
+  const idsList = t.ids.length ? `Reciben avisos y pueden controlar los contenedores: ${t.ids.map(i => `<code>${esc(i)}</code>`).join(', ')}.` : '';
   const idsSub = t.errorIds ? `<span class="st-pill err">${esc(t.errorIds)}</span>`
     : idsFromEnv ? `${TG_ENV_HELP} ${idsList}`
     : 'Separados por comas. Consigue tu ID con <a href="https://t.me/userinfobot" target="_blank" rel="noopener noreferrer">@userinfobot</a>. Cualquier otro que escriba al bot se ignora.';
@@ -1211,7 +1214,7 @@ function settingsAlerts(d) {
   const editable = !tokenFromEnv || !idsFromEnv;
   const connection = stCard({
     icon: 'send', title: 'Telegram',
-    desc: 'Bot para recibir avisos en el móvil y consultar el estado con comandos de solo lectura. Qué avisos llegan se elige en la tarjeta de al lado.',
+    desc: 'Bot para recibir avisos en el móvil y gestionar los contenedores: escríbele «Dockers» para ver su estado y sus logs, encenderlos, apagarlos o reiniciarlos. Qué avisos llegan se elige en la tarjeta de al lado.',
     source: tokenFromEnv && idsFromEnv ? '.env' : 'data/telegram-config.json',
     body: `
       <div class="st-status"><span class="st-dot ${level}"></span><span><b>${label}</b> ${text}</span></div>
@@ -1249,7 +1252,7 @@ function settingsAlerts(d) {
         stRow('Bucle de reinicios', 'Caídas de un mismo contenedor dentro de la ventana.',
           `<span class="st-inline">${num('st-tg-reinicios', 'reiniciosBucle', t.reiniciosBucle)} en
            ${num('st-tg-ventana', 'ventanaBucleMinutos', t.ventanaBucleMinutos)} min</span>`),
-        stRow('Comprobación de recursos', 'Cada cuánto se miran temperatura, disco y versión nueva.',
+        stRow('Comprobación de recursos', 'Cada cuánto se miran temperatura, disco, versión nueva y errores en los logs.',
           `<span class="st-inline">${num('st-tg-intervalo', 'intervaloSegundos', t.intervaloSegundos)} s</span>`),
         stRow('Timeout de la API', null,
           `<span class="st-inline">${num('st-tg-timeout', 'timeoutSegundos', t.timeoutSegundos)} s</span>`),
@@ -1438,7 +1441,9 @@ function requestNotifPermission() {
 function checkContainerAlerts(list) {
   list.forEach(c => {
     const prev = prevContainerStates[c.id];
-    if (prev === 'running' && c.status !== 'running' && !c.finalizado) {
+    // Preparar una copia pausa contenedores a propósito: no es una caída.
+    const copying = c.status === 'paused' && copyBusy();
+    if (prev === 'running' && c.status !== 'running' && !c.finalizado && !copying) {
       fireNotif(`Contenedor caído: ${c.name}`, `Estado: ${STATUS_LABELS[c.status] || c.status}`);
     }
   });
@@ -2874,6 +2879,447 @@ async function runCleanup() {
     toast(`Error: ${err.message}`, 'error');
     q('cleanup-run-btn').disabled = false;
   }
+}
+
+// ── Eventos ────────────────────────────────────────────────────────────────
+// Historial guardado por el servidor (/api/eventos). Se filtra en el navegador.
+const EVENTS_REFRESH_MS = 10000;
+const EVENTS_LIMIT = 2000;
+const EVENT_TYPES = {
+  creado: ['Creado', ''], arrancado: ['Arrancado', 'ok'], parado: ['Parado', ''], terminado: ['Terminado', ''],
+  caida: ['Caída', 'bad'], sin_memoria: ['Sin memoria', 'bad'], pausado: ['Pausado', ''], reanudado: ['Reanudado', ''],
+  salud_bien: ['Sano', 'ok'], salud_mal: ['Con fallos', 'bad'], borrado: ['Borrado', ''],
+};
+// Solo los códigos con un significado fijo; los demás los decide cada aplicación.
+const EXIT_CODES = {
+  125: 'Docker no pudo arrancarlo', 126: 'el comando no se puede ejecutar', 127: 'comando no encontrado',
+  134: 'abortado (SIGABRT)', 137: 'matado (SIGKILL)', 139: 'violación de segmento (SIGSEGV)', 143: 'terminado (SIGTERM)',
+};
+const eventsState = { data: null, timer: null };
+
+function openEvents() {
+  closeEvents();
+  eventsState.timer = setInterval(loadEvents, EVENTS_REFRESH_MS);
+  return loadEvents();
+}
+
+function closeEvents() {
+  clearInterval(eventsState.timer);
+  eventsState.timer = null;
+}
+
+async function loadEvents() {
+  try {
+    const res = await fetch(`/api/eventos?limite=${EVENTS_LIMIT}`);
+    if (!res.ok) throw new Error(await apiError(res));
+    eventsState.data = await res.json();
+    fillEventContainers();
+    renderEvents();
+  } catch (err) {
+    // Con datos en pantalla, un fallo puntual no los borra.
+    if (!eventsState.data) q('events-list').innerHTML = `<span style="color:var(--red)">Error: ${esc(err.message)}</span>`;
+  }
+}
+
+function fillEventContainers() {
+  const sel = q('events-container'), current = sel.value;
+  const names = [...new Set(eventsState.data.eventos.map(e => e.contenedor))].sort((a, b) => a.localeCompare(b));
+  if (current && !names.includes(current)) names.push(current);
+  sel.innerHTML = '<option value="">Todos</option>' + names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+  sel.value = current;
+}
+
+function eventIsProblem(e) { return EVENT_TYPES[e.tipo]?.[1] === 'bad'; }
+
+function eventDetail(e) {
+  if (e.codigo == null) return '';
+  return `código ${e.codigo}${EXIT_CODES[e.codigo] ? `: ${EXIT_CODES[e.codigo]}` : ''}`;
+}
+
+function eventRow(e) {
+  const [label, level] = EVENT_TYPES[e.tipo] || [e.tipo, ''];
+  const time = new Date(e.momento * 1000).toLocaleTimeString('es');
+  return `<tr><td>${time}</td><td><span class="status-dot ev-${level || 'none'}">${esc(label)}</span></td>
+    <td><span class="mono">${esc(e.contenedor)}</span></td><td><span class="dim">${esc(e.stack)}</span></td><td>${esc(eventDetail(e))}</td></tr>`;
+}
+
+// Agrupados por día, con los problemas de cada uno en la cabecera.
+function eventsHtml(rows) {
+  const days = new Map();
+  rows.forEach(e => {
+    const day = new Date(e.momento * 1000).toLocaleDateString('es', { weekday: 'long', day: 'numeric', month: 'long' });
+    if (!days.has(day)) days.set(day, []);
+    days.get(day).push(e);
+  });
+  return [...days].map(([day, list]) => {
+    const bad = list.filter(eventIsProblem).length;
+    return `<h3 class="conn-group ev-day">${esc(day)} <span class="dim">· ${plural(list.length, 'evento', 'eventos')}</span>${bad ? ` <span class="conn-bad">· ${plural(bad, 'problema', 'problemas')}</span>` : ''}</h3>` +
+      connTable(['Hora', 'Evento', 'Contenedor', 'Stack', 'Detalle'], list.map(eventRow).join(''));
+  }).join('');
+}
+
+function renderEvents() {
+  const d = eventsState.data;
+  if (!d) return;
+  const name = q('events-container').value, onlyBad = q('events-bad').checked;
+  const rows = d.eventos.filter(e => (!name || e.contenedor === name) && (!onlyBad || eventIsProblem(e)));
+  const keep = d.retencion_dias > 0 ? `Se guardan ${d.retencion_dias} días.` : 'Se guardan sin límite de tiempo.';
+  q('events-hint').textContent = (d.activo
+    ? `Arranques, paradas, caídas y cambios de salud de los contenedores. ${keep}`
+    : 'El historial de eventos está desactivado ([registro] eventos en config.ini): solo se ve lo guardado antes.')
+    + (d.eventos.length >= EVENTS_LIMIT ? ` Solo se muestran los ${EVENTS_LIMIT} más recientes.` : '');
+  q('events-list').innerHTML = eventsHtml(rows) || `<p class="dim">${onlyBad ? 'Ningún problema registrado.' : 'Sin eventos todavía.'}</p>`;
+}
+
+// ── Registros ──────────────────────────────────────────────────────────────
+// Logs en vivo de varios contenedores por un solo WebSocket. El servidor marca
+// qué líneas son fallos; el texto y «solo errores» se filtran aquí.
+const FEED_MAX_LINES = 5000;
+const FEED_MAX_CONTAINERS = 20;
+const FEED_COLORS = 8;
+const feed = { ws: null, selected: new Set(), colors: new Map(), lines: [], dropped: 0, paused: false };
+
+async function openFeed() {
+  if (!data.containers.length) await loadContainers();
+  if (currentView !== 'registros') return;  // se cambió de sección mientras cargaba
+  const names = new Set(data.containers.map(c => c.name));
+  [...feed.selected].filter(n => !names.has(n)).forEach(n => feed.selected.delete(n));
+  paintFeedPicker();
+  connectFeed();
+}
+
+function closeFeed() {
+  if (!feed.ws) return;
+  feed.ws.onclose = feed.ws.onmessage = null;
+  feed.ws.close();
+  feed.ws = null;
+}
+
+function paintFeedPicker() {
+  const keys = [...new Set(data.containers.map(groupKeyOf))].sort((a, b) => groupTitleOf(a).localeCompare(groupTitleOf(b)));
+  q('feed-group').innerHTML = '<option value="">Elegir un grupo...</option>' +
+    keys.map(k => `<option value="${esc(k)}">${esc(groupTitleOf(k))}</option>`).join('');
+  q('feed-chips').innerHTML = [...data.containers].sort((a, b) => a.name.localeCompare(b.name)).map(c => {
+    const on = feed.selected.has(c.name);
+    return `<button class="feed-chip ${on ? `on feed-c${feedColor(c.name)}` : ''}" aria-pressed="${on}" data-name="${esc(c.name)}" onclick="toggleFeed(this.dataset.name)">${esc(c.name)}</button>`;
+  }).join('');
+}
+
+function feedColor(name) {
+  if (!feed.colors.has(name)) feed.colors.set(name, feed.colors.size % FEED_COLORS);
+  return feed.colors.get(name);
+}
+
+function selectFeed(names) {
+  if (names.length > FEED_MAX_CONTAINERS) {
+    toast(`Como mucho ${FEED_MAX_CONTAINERS} contenedores a la vez`, 'error');
+    return;
+  }
+  feed.selected = new Set(names);
+  paintFeedPicker();
+  connectFeed();
+}
+
+function toggleFeed(name) {
+  selectFeed(feed.selected.has(name) ? [...feed.selected].filter(n => n !== name) : [...feed.selected, name]);
+}
+
+function selectFeedGroup(key) {
+  if (key) selectFeed(data.containers.filter(c => groupKeyOf(c) === key).map(c => c.name));
+}
+
+function setFeedStatus(text) { q('feed-status').textContent = text; }
+
+// Al reconectar el servidor vuelve a mandar el final de cada log: se empieza de cero.
+function connectFeed() {
+  closeFeed();
+  feed.lines = [];
+  feed.dropped = 0;
+  renderFeed();
+  if (!feed.selected.size) { setFeedStatus(''); return; }
+  setFeedStatus('Conectando...');
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  feed.ws = new WebSocket(`${proto}//${location.host}/ws/registros?contenedores=${encodeURIComponent([...feed.selected].join(','))}`);
+  feed.ws.onopen = () => setFeedStatus('En vivo');
+  feed.ws.onmessage = ({ data: raw }) => addFeedLines(JSON.parse(raw));
+  feed.ws.onclose = () => { feed.ws = null; setFeedStatus('Conexión cerrada: pulsa Actualizar'); };
+}
+
+function feedLine(l) {
+  const cut = l.texto.indexOf(' ');
+  return { name: l.contenedor, bad: l.fallo, at: l.texto.slice(0, cut), text: l.texto.slice(cut + 1) };
+}
+
+function addFeedLines({ lineas, omitidas }) {
+  feed.dropped += omitidas;
+  const added = lineas.map(feedLine);
+  const last = feed.lines.at(-1)?.at ?? '';
+  // El historial de cada contenedor llega por separado; después, casi siempre en orden.
+  const inOrder = added.every((l, i) => l.at >= (i ? added[i - 1].at : last));
+  feed.lines.push(...added);
+  if (!inOrder) feed.lines.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
+  const overflow = feed.lines.length > FEED_MAX_LINES;
+  if (overflow) feed.lines.splice(0, feed.lines.length - FEED_MAX_LINES);
+  if (feed.paused) { paintFeedCount(); return; }
+  if (inOrder && !overflow) appendFeed(added); else renderFeed();
+}
+
+function feedMatches(l) {
+  const text = q('feed-filter').value.trim().toLowerCase();
+  return (!q('feed-bad').checked || l.bad) && (!text || l.text.toLowerCase().includes(text) || l.name.toLowerCase().includes(text));
+}
+
+function feedTime(at) {
+  const date = new Date(at);
+  return Number.isNaN(date.getTime()) ? at : date.toLocaleTimeString('es');
+}
+
+function feedLineHtml(l) {
+  return `<div class="feed-line ${l.bad ? 'bad' : ''}"><span class="feed-time" title="${esc(l.at)}">${esc(feedTime(l.at))}</span>` +
+    `<span class="feed-name feed-c${feedColor(l.name)}" title="${esc(l.name)}">${esc(l.name)}</span><span class="feed-text">${esc(l.text)}</span></div>`;
+}
+
+function paintFeedCount() {
+  const bad = feed.lines.filter(l => l.bad).length;
+  q('feed-count').textContent = !feed.lines.length ? '' : `${plural(feed.lines.length, 'línea', 'líneas')} · ${bad} de error` +
+    (feed.dropped ? ` · ${feed.dropped} perdidas por ir demasiado rápido` : '');
+}
+
+function scrollFeed() {
+  if (q('feed-scroll').checked) q('feed-output').scrollTop = q('feed-output').scrollHeight;
+}
+
+function appendFeed(lines) {
+  const out = q('feed-output'), shown = lines.filter(feedMatches);
+  if (shown.length) {
+    out.querySelector('.empty')?.remove();
+    out.insertAdjacentHTML('beforeend', shown.map(feedLineHtml).join(''));
+    scrollFeed();
+  }
+  paintFeedCount();
+}
+
+function feedEmptyText() {
+  if (!feed.selected.size) return 'Elige uno o varios contenedores, o un grupo entero.';
+  return feed.lines.length ? 'Ninguna línea coincide con el filtro.' : 'Sin líneas todavía.';
+}
+
+function renderFeed() {
+  q('feed-output').innerHTML = feed.lines.filter(feedMatches).map(feedLineHtml).join('') || `<div class="empty">${feedEmptyText()}</div>`;
+  scrollFeed();
+  paintFeedCount();
+}
+
+function toggleFeedPause() {
+  feed.paused = !feed.paused;
+  q('feed-pause').textContent = feed.paused ? 'Reanudar' : 'Pausar';
+  if (!feed.paused) renderFeed();
+}
+
+function clearFeed() {
+  feed.lines = [];
+  feed.dropped = 0;
+  renderFeed();
+}
+
+// Lo que se ve, con el filtro puesto.
+function downloadFeed() {
+  const lines = feed.lines.filter(feedMatches);
+  if (!lines.length) { toast('No hay líneas que descargar', 'info'); return; }
+  const url = URL.createObjectURL(new Blob([lines.map(l => `${l.at} ${l.name} ${l.text}\n`).join('')], { type: 'text/plain' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `registros-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.log`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ── Copias ─────────────────────────────────────────────────────────────────
+// El servidor prepara un .tar.gz temporal con las carpetas elegidas y, al estar
+// listo, se descarga solo si lo pidió esta pestaña.
+const COPY_POLL_MS = 1000;
+const copyState = { containers: [], selected: new Map(), job: null, mine: null, timer: null };
+
+async function openCopies() {
+  if (!copyState.containers.length) q('copy-list').innerHTML = '<span class="dim">Cargando...</span>';
+  pollCopy();
+  try {
+    const res = await fetch('/api/copias/carpetas');
+    if (!res.ok) throw new Error(await apiError(res));
+    copyState.containers = await res.json();
+    const names = new Set(copyState.containers.map(c => c.nombre));
+    [...copyState.selected.keys()].filter(n => !names.has(n)).forEach(n => copyState.selected.delete(n));
+    renderCopyList();
+  } catch (err) {
+    q('copy-list').innerHTML = `<span style="color:var(--red)">Error: ${esc(err.message)}</span>`;
+  }
+}
+
+function copyPaths(name) {
+  if (!copyState.selected.has(name)) copyState.selected.set(name, new Set());
+  return copyState.selected.get(name);
+}
+
+const COPY_TYPES = { volume: 'volumen', bind: 'carpeta del servidor' };
+
+function copyFolderHtml(c, path, folder) {
+  const info = folder
+    ? `${COPY_TYPES[folder.tipo] || folder.tipo}: ${folder.origen}${folder.escritura ? '' : ' (solo lectura)'}`
+    : 'añadida a mano';
+  const checked = copyState.selected.get(c.nombre)?.has(path) ? 'checked' : '';
+  return `<label class="copy-folder"><input type="checkbox" data-name="${esc(c.nombre)}" data-path="${esc(path)}" ${checked} onchange="toggleCopyPath(this)" />` +
+    `<span class="mono">${esc(path)}</span><span class="dim" title="${esc(info)}">${esc(info)}</span></label>`;
+}
+
+function copyContainerHtml(c) {
+  const known = new Set(c.carpetas.map(f => f.ruta));
+  const extra = [...(copyState.selected.get(c.nombre) || [])].filter(p => !known.has(p));
+  const folders = c.carpetas.map(f => copyFolderHtml(c, f.ruta, f)).join('') + extra.map(p => copyFolderHtml(c, p)).join('');
+  const name = esc(c.nombre);
+  return `<div class="copy-item" data-search="${esc(`${c.nombre} ${c.proyecto || ''}`.toLowerCase())}">
+    <div class="copy-head"><span class="mono cell-name">${name}</span>${c.proyecto ? `<span class="dim">${esc(c.proyecto)}</span>` : ''}
+      ${c.carpetas.length > 1 ? `<button class="btn-xs section-action" data-name="${name}" onclick="toggleCopyAll(this.dataset.name)">Todas</button>` : ''}</div>
+    ${folders || '<p class="dim copy-none">Sin volúmenes ni carpetas montadas: lo que guarde se pierde al recrearlo.</p>'}
+    <form class="copy-add" data-name="${name}" onsubmit="addCopyPath(event)">
+      <input class="form-input" placeholder="Otra carpeta del contenedor, p. ej. /app/datos" aria-label="Otra carpeta de ${name}" />
+      <button class="btn-xs" type="submit">Añadir</button>
+    </form>
+  </div>`;
+}
+
+function renderCopyList() {
+  q('copy-list').innerHTML = copyState.containers.map(copyContainerHtml).join('') || '<p class="dim">No hay contenedores.</p>';
+  filterCopies();
+  updateCopyCount();
+}
+
+function filterCopies() {
+  const text = q('copy-filter').value.trim().toLowerCase();
+  document.querySelectorAll('#copy-list .copy-item').forEach(el => el.classList.toggle('hidden', !el.dataset.search.includes(text)));
+}
+
+function toggleCopyPath(input) {
+  const paths = copyPaths(input.dataset.name);
+  if (input.checked) paths.add(input.dataset.path); else paths.delete(input.dataset.path);
+  updateCopyCount();
+}
+
+function toggleCopyAll(name) {
+  const paths = copyPaths(name);
+  const all = copyState.containers.find(c => c.nombre === name).carpetas.map(f => f.ruta);
+  const marked = all.every(p => paths.has(p));
+  all.forEach(p => (marked ? paths.delete(p) : paths.add(p)));
+  renderCopyList();
+}
+
+function addCopyPath(event) {
+  event.preventDefault();
+  const path = event.target.querySelector('input').value.trim().replace(/(.)\/+$/, '$1');
+  if (!path.startsWith('/') || path === '/') { toast('Escribe una ruta absoluta, como /app/datos', 'error'); return; }
+  copyPaths(event.target.dataset.name).add(path);
+  renderCopyList();
+}
+
+function copySelection() {
+  return [...copyState.selected].filter(([, paths]) => paths.size)
+    .map(([contenedor, paths]) => ({ contenedor, rutas: [...paths] }));
+}
+
+function copyBusy() { return copyState.job?.estado === 'preparando'; }
+
+function updateCopyCount() {
+  const total = copySelection().reduce((n, s) => n + s.rutas.length, 0);
+  const btn = q('copy-start-btn');
+  btn.disabled = !total || copyBusy();
+  btn.textContent = total ? `Preparar copia (${plural(total, 'carpeta', 'carpetas')})` : 'Preparar copia';
+}
+
+async function startCopy() {
+  const pause = q('copy-pause').checked;
+  const selection = copySelection();
+  if (pause && !confirm(`Cada contenedor elegido (${selection.length}) dejará de responder mientras se leen sus carpetas. ¿Preparar la copia?`)) return;
+  q('copy-start-btn').disabled = true;
+  try {
+    const res = await fetch('/api/copias', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seleccion: selection, pausar: pause, configuracion: q('copy-config').checked }),
+    });
+    if (!res.ok) throw new Error(await apiError(res));
+    const { copia } = await res.json();
+    copyState.mine = copia.id;
+    paintCopyJob(copia);
+    scheduleCopyPoll();
+  } catch (err) {
+    toast(`Error: ${err.message}`, 'error');
+    updateCopyCount();
+  }
+}
+
+function scheduleCopyPoll() {
+  clearTimeout(copyState.timer);
+  copyState.timer = setTimeout(pollCopy, COPY_POLL_MS);
+}
+
+// Sigue aunque se cambie de sección: la descarga tiene que saltar igualmente.
+async function pollCopy() {
+  try {
+    const res = await fetch('/api/copias');
+    if (res.status === 401) return;
+    if (!res.ok) throw new Error(await apiError(res));
+    const { copia } = await res.json();
+    paintCopyJob(copia);
+    if (copia && copia.id === copyState.mine && copia.estado !== 'preparando') {
+      copyState.mine = null;
+      if (copia.estado === 'lista') downloadCopy(copia.id);
+    }
+  } catch (_) {
+    // Un corte puntual no pierde la copia: se vuelve a preguntar.
+  }
+  if (copyBusy()) scheduleCopyPoll();
+}
+
+function downloadCopy(id) {
+  const link = document.createElement('a');
+  link.href = `/api/copias/${encodeURIComponent(id)}/descarga`;
+  link.download = '';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+function copyJobHtml(job) {
+  const notes = job.avisos.map(a => `<p class="copy-note">${esc(a)}</p>`).join('');
+  const id = esc(job.id);
+  if (job.estado === 'preparando') {
+    return `<h3>Preparando la copia</h3><div class="copy-job-row"><div><b>${fmtBytes(job.leidos)} leídos</b><p class="dim">${esc(job.paso || 'Empezando')}</p></div>
+      <button class="btn-red section-action" onclick="discardCopy('${id}')">Cancelar</button></div>${notes}`;
+  }
+  if (job.estado === 'lista') {
+    const until = new Date(job.caduca * 1000).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' });
+    return `<h3>Copia lista</h3><div class="copy-job-row"><div><b class="mono">${esc(job.nombre)}</b><p class="dim">${fmtBytes(job.tamano)} · se borra del servidor a las ${until}</p></div>
+      <button class="btn-accent section-action" onclick="downloadCopy('${id}')">Descargar</button>
+      <button class="btn-red" onclick="discardCopy('${id}')">Borrar del servidor</button></div>${notes}`;
+  }
+  return `<h3>La copia no se ha completado</h3><div class="copy-job-row"><p class="copy-error">${esc(job.error)}</p>
+    <button class="section-action" onclick="discardCopy('${id}')">Cerrar</button></div>${notes}`;
+}
+
+function paintCopyJob(job) {
+  copyState.job = job;
+  const visible = job && job.estado !== 'cancelada';
+  q('copy-job').innerHTML = visible ? `<section class="srv-panel copy-job" aria-live="polite">${copyJobHtml(job)}</section>` : '';
+  updateCopyCount();
+}
+
+async function discardCopy(id) {
+  try {
+    const res = await fetch(`/api/copias/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!res.ok && res.status !== 404) throw new Error(await apiError(res));
+  } catch (err) {
+    toast(`Error: ${err.message}`, 'error');
+  }
+  pollCopy();
 }
 
 // ── Conexiones ─────────────────────────────────────────────────────────────

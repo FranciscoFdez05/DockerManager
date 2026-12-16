@@ -40,6 +40,7 @@
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4L21 8M21 3v5h-5"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 11l5 5 5-5M4 20h16"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><path d="M3 4h18v5H3zM5 9v11h14V9M10 13h4"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
     <symbol id="i-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></symbol>
@@ -143,10 +144,13 @@
         <div class="side-title">Monitorización</div>
         <a class="side-link" data-view="servidor" href="#/servidor"><svg class="ico" aria-hidden="true"><use href="#i-server"/></svg>Servidor</a>
         <a class="side-link" data-view="actividad" href="#/actividad"><svg class="ico" aria-hidden="true"><use href="#i-activity"/></svg>Actividad</a>
+        <a class="side-link" data-view="eventos" href="#/eventos"><svg class="ico" aria-hidden="true"><use href="#i-history"/></svg>Eventos</a>
+        <a class="side-link" data-view="registros" href="#/registros"><svg class="ico" aria-hidden="true"><use href="#i-logs"/></svg>Registros</a>
         <a class="side-link" data-view="conexiones" href="#/conexiones"><svg class="ico" aria-hidden="true"><use href="#i-share"/></svg>Conexiones</a>
         <a class="side-link" data-view="sistema" href="#/sistema"><svg class="ico" aria-hidden="true"><use href="#i-info"/></svg>Sistema</a>
 
         <div class="side-title">Mantenimiento</div>
+        <a class="side-link" data-view="copias" href="#/copias"><svg class="ico" aria-hidden="true"><use href="#i-archive"/></svg>Copias</a>
         <a class="side-link" data-view="limpieza" href="#/limpieza"><svg class="ico" aria-hidden="true"><use href="#i-trash"/></svg>Limpieza</a>
       </nav>
       <div class="side-foot">
@@ -329,6 +333,30 @@
         </section>
 
         <!-- Conexiones -->
+        <section id="view-eventos" class="view hidden">
+          <p id="events-hint" class="modal-hint"></p>
+          <div class="cleanup-controls">
+            <label>Contenedor <select id="events-container" class="form-input" onchange="renderEvents()"><option value="">Todos</option></select></label>
+            <label><input id="events-bad" type="checkbox" onchange="renderEvents()" /> Solo problemas</label>
+          </div>
+          <div id="events-list" class="conn-list events-list"><span class="dim">Cargando...</span></div>
+        </section>
+
+        <section id="view-registros" class="view hidden">
+          <div class="cleanup-controls">
+            <select id="feed-group" class="form-input feed-group" aria-label="Grupo de contenedores" onchange="selectFeedGroup(this.value)"></select>
+            <input id="feed-filter" type="search" class="form-input conn-filter" placeholder="Buscar en los registros" aria-label="Buscar en los registros" oninput="renderFeed()" />
+            <label><input id="feed-bad" type="checkbox" onchange="renderFeed()" /> Solo errores</label>
+            <label><input id="feed-scroll" type="checkbox" checked onchange="scrollFeed()" /> Auto-scroll</label>
+            <button id="feed-pause" onclick="toggleFeedPause()">Pausar</button>
+            <button onclick="clearFeed()">Limpiar</button>
+            <button onclick="downloadFeed()">Descargar</button>
+          </div>
+          <div id="feed-chips" class="feed-chips" role="group" aria-label="Contenedores"></div>
+          <div class="feed-info"><span id="feed-status" aria-live="polite"></span><span id="feed-count"></span></div>
+          <div id="feed-output" class="log-output feed-output"></div>
+        </section>
+
         <section id="view-conexiones" class="view hidden">
           <div class="conn-tabs">
             <div class="conn-tablist" role="tablist" aria-label="Conexiones">
@@ -373,6 +401,24 @@
         </section>
 
         <!-- Limpieza -->
+        <section id="view-copias" class="view hidden">
+          <div id="copy-job"></div>
+          <section class="srv-panel">
+            <h3>Qué guardar</h3>
+            <p class="modal-hint">
+              Elige las carpetas importantes. Se juntan en un .tar.gz temporal en el servidor y se descargan en este equipo.
+              La copia va sin cifrar y puede llevar contraseñas: guárdala en un sitio seguro.
+            </p>
+            <div class="cleanup-controls">
+              <input id="copy-filter" type="search" class="filter-input copy-filter" placeholder="Filtrar..." aria-label="Filtrar contenedores" oninput="filterCopies()" />
+              <label title="Sin pausa, una base de datos en uso puede quedar a medias en la copia"><input id="copy-pause" type="checkbox" checked /> Pausar cada contenedor mientras se copia (recomendado)</label>
+              <label title="Añade docker inspect: imagen, puertos, volúmenes y variables de entorno"><input id="copy-config" type="checkbox" /> Incluir la configuración (lleva las variables de entorno, con sus contraseñas)</label>
+              <button id="copy-start-btn" class="btn-accent section-action" onclick="startCopy()" disabled>Preparar copia</button>
+            </div>
+            <div id="copy-list" class="copy-list"></div>
+          </section>
+        </section>
+
         <section id="view-limpieza" class="view hidden">
           <section class="srv-panel">
             <h3>Recursos en desuso</h3>

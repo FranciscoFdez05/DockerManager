@@ -144,7 +144,7 @@ def test_cliente_getUpdates_amplia_el_timeout_con_el_long_polling():
     assert cliente.obtenerActualizaciones(10, 30) == [{"update_id": 1}]
     peticion, timeout = abrir.peticiones[0]
     assert timeout == 35
-    assert json.loads(peticion.data)["allowed_updates"] == ["message"]
+    assert json.loads(peticion.data)["allowed_updates"] == ["message", "callback_query"]
 
 
 def test_cliente_429_devuelve_reintento_y_oculta_token():

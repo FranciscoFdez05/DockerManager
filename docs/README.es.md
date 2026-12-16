@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.6.0-blue" alt="Versión"></a>
+  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.7.0-blue" alt="Versión"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -93,8 +93,11 @@ Interfaz web **autoalojada** para gestionar Docker desde el navegador. Construid
 - Seguridad: login correcto (con IP), IP bloqueada, cambio de contraseña y configuración inicial
 - Versión nueva publicada y resultado de la actualización (correcta o fallida, con la salida del script)
 - Temperatura de CPU crítica y disco casi lleno, con aviso de recuperación
-- Comandos de solo lectura: `/estado`, `/contenedores`, `/ayuda`
-- Solo los IDs de `TELEGRAM_IDS_PERMITIDOS` reciben avisos y obtienen respuesta, y solo por chat privado. Los mensajes de cualquier otro se descartan sin leer su texto ni contestar
+- Errores nuevos en los logs de los contenedores en marcha: como mucho un aviso por contenedor cada 30 minutos, con el resto acumulado en el siguiente. La detección es aproximada y puede dar algún falso positivo
+- Menú de botones: escribe `Dockers` (o `/dockers`) para listar los contenedores, ver su estado, sus últimos logs y sus fallos, y encenderlos, apagarlos o reiniciarlos. Apagar y reiniciar piden confirmación, y los avisos de contenedores llevan los mismos botones
+- DockerManager y su Caddy no se pueden apagar desde el bot, solo reiniciar. Tampoco se pueden eliminar contenedores
+- Comandos de texto: `/estado`, `/contenedores`, `/ayuda`
+- Solo los IDs de `TELEGRAM_IDS_PERMITIDOS` reciben avisos, obtienen respuesta y pueden pulsar botones, y solo por chat privado. Los mensajes de cualquier otro se descartan sin leer su texto ni contestar
 - Long-polling, sin webhook: no se expone ningún puerto adicional
 
 ### PWA
@@ -170,17 +173,20 @@ Todo se ajusta en `config.ini`. Las variables de entorno (`DATA_DIR`, `PORT`, `H
 | `servidor` | `temperatura_aviso` | `70` | Temperatura de aviso (ºC) si el sensor no publica la suya |
 | `servidor` | `temperatura_critica` | `85` | Temperatura crítica (ºC) si el sensor no publica la suya |
 | `servidor` | `ruta_disco` | `/` | Ruta cuyo sistema de ficheros mide la vista Servidor |
+| `copias` | `caducidad_minutos` | `60` | Minutos que una copia lista espera en el servidor a que la descargues |
+| `copias` | `espacio_libre_minimo_mb` | `1024` | Espacio libre que una copia no puede gastar; si baja de ahí, se cancela |
 | `registro` | `auditoria` | `true` | Registrar cada petición al panel (IP, ruta, contenedor, código) |
 | `registro` | `conexiones` | `true` | Muestrear las conexiones TCP de cada contenedor y del servidor. Necesita `pid: host` en `docker-compose.yml` |
+| `registro` | `eventos` | `true` | Guardar el historial de eventos de los contenedores |
 | `registro` | `intervalo_conexiones_segundos` | `15` | Cada cuánto se muestrea |
 | `registro` | `retencion_dias` | `30` | Días que se guarda lo que no se vuelve a ver. `0` = no borrar nunca |
 | `registro` | `volcado_segundos` | `10` | Cada cuánto se escriben en disco las peticiones acumuladas |
 | `registro` | `max_filas` | `200000` | Tope de filas por tabla; se borran primero las más antiguas para que una inundación de peticiones no llene el disco. `0` = sin tope |
 | `actividad` | `mostrar_argumentos` | `false` | Mostrar la línea de órdenes completa de cada proceso. Puede contener contraseñas o tokens |
 | `actividad` | `max_conexiones` | `1000` | Tope de conexiones abiertas que se envían al navegador. Los totales y rankings las cuentan todas |
-| `telegram` | `notificar` | todas | Categorías de aviso: `sistema`, `contenedores`, `seguridad`, `actualizaciones`, `recursos` |
+| `telegram` | `notificar` | todas | Categorías de aviso: `sistema`, `contenedores`, `seguridad`, `actualizaciones`, `recursos`, `logs` |
 | `telegram` | `timeout_segundos` | `10` | Timeout de cada petición a la API de Telegram |
-| `telegram` | `intervalo_segundos` | `60` | Cada cuánto se comprueban recursos y actualizaciones |
+| `telegram` | `intervalo_segundos` | `60` | Cada cuánto se comprueban recursos, actualizaciones y logs de los contenedores |
 | `telegram` | `disco_aviso_pct` | `90` | Uso de disco (%) a partir del que se avisa |
 | `telegram` | `reinicios_bucle` | `3` | Caídas de un contenedor que cuentan como bucle de reinicios... |
 | `telegram` | `ventana_bucle_minutos` | `10` | ...dentro de estos minutos |
@@ -195,6 +201,8 @@ Telegram se configura desde **Ajustes › Avisos** en la web y se aplica sin rei
 4. Usa **Enviar prueba** para comprobar que los mensajes llegan.
 
 Las categorías y los umbrales se cambian en la misma pantalla. Lo guardado desde la web va a `telegram-config.json`, dentro del directorio de datos y con permisos `0600`, y tiene prioridad sobre `[telegram]` de `config.ini`. **Borrar configuración guardada** elimina ese fichero.
+
+Quien entre en una cuenta de Telegram autorizada podrá apagar tus contenedores: activa en ella la verificación en dos pasos. Los logs que envía el bot pasan por los servidores de Telegram sin cifrado de extremo a extremo y pueden contener secretos. Cada acción queda en el log de DockerManager con el ID del usuario.
 
 Si cambian el token o los IDs, los IDs que estaban autorizados reciben un aviso con la IP desde la que se hizo el cambio.
 
@@ -238,7 +246,7 @@ Caddy corre como root dentro de su contenedor, como en los otros dos proyectos. 
 ./docker-update.sh
 ```
 
-**Desde la web** — pulsa la versión de la cabecera (`v1.6.0`) y se abre el desplegable de
+**Desde la web** — pulsa la versión de la cabecera (`v1.7.0`) y se abre el desplegable de
 actualización: versión instalada y última publicada (leída del `version.py` de la rama en
 GitHub), **Comprobar versiones** y **Actualizar ahora**. Si hay versión nueva, la versión lleva
 un punto ámbar. Los dos botones abren la ventana de actualización, con las dos versiones y las
@@ -286,6 +294,9 @@ El menú lateral elige qué vista ocupa el contenido principal. Cada vista tiene
 - **Sistema** — información del host y del demonio Docker.
 - **Servidor** — estado del host: CPU, memoria, disco, temperaturas y gráfica histórica. Dentro del contenedor, CPU, carga, memoria, E/S de disco y temperaturas son las del host (`/proc` y `/sys` no se aíslan por contenedor). No se muestran el tráfico de red ni los procesos del host: en modo bridge el contenedor solo ve los suyos. Las temperaturas necesitan un sensor expuesto en `/sys/class/hwmon`; las máquinas virtuales no suelen tenerlo.
 - **Actividad / Conexiones** — lo que pasa en el servidor ahora mismo y el historial de quién se conecta a qué.
+- **Eventos** — historial de arranques, paradas, caídas (con su código de salida), faltas de memoria y cambios de salud de los contenedores. Funciona sin Telegram y recupera lo ocurrido con la app parada, si Docker aún lo recuerda.
+- **Registros** — logs en vivo de hasta 20 contenedores, o de un grupo entero, mezclados por hora, con búsqueda, solo errores, pausa y descarga. Los errores se detectan con el mismo criterio que **Ver fallos**.
+- **Copias** — elige las carpetas importantes de cada contenedor (volúmenes, carpetas del servidor montadas u otra ruta que escribas) y descárgalas en el equipo desde el que usas el panel. Ver [Copias de carpetas](#copias-de-carpetas).
 - **Limpieza** — muestra las imágenes y volúmenes viejos sin usar antes de borrarlos, e incluye el botón de prune. La antigüedad por defecto es `[limpieza] dias_por_defecto` en `config.ini`.
 - **Ajustes** — al pie del menú lateral. Vista de solo lectura de la configuración en vigor (`config.ini` y `.env`), agrupada en *Cuenta y seguridad*, *HTTPS*, *Avisos*, *Actualizaciones* y *Servidor y limpieza*, con las acciones relacionadas: cambiar la contraseña, mensaje de prueba de Telegram, comprobar/lanzar la actualización y abrir la vista Limpieza. Los valores se siguen cambiando en `config.ini` / `.env` y se aplican al reiniciar. El token de Telegram nunca llega al navegador, ni enmascarado.
 
@@ -307,9 +318,13 @@ DockerManager/
 ├── install.sh           # Instalador nativo (Ubuntu + systemd)
 ├── docker-update.sh    # Actualiza, comprueba y vuelve atrás si falla
 ├── actualizacion.py     # Comprobación de versión y petición al vigilante
+├── eventos.py           # Historial de eventos de los contenedores (arranques, caídas, salud)
+├── seguidorLogs.py      # Logs en vivo de varios contenedores a la vez
+├── copias.py            # .tar.gz temporal con carpetas de los contenedores, para descargar
 ├── limpieza.py          # Limpieza selectiva de imágenes y volúmenes viejos sin usar
 ├── telegrama.py         # Cliente de la Bot API, lista blanca y cola de avisos
-├── avisos.py            # Qué se avisa y cuándo; comandos de solo lectura del bot
+├── avisos.py            # Qué se avisa y cuándo; comandos de texto del bot
+├── menuTelegram.py      # Menú de botones del bot: estado, logs y acciones
 ├── configTelegram.py    # Configuración de Telegram editable desde la web (.env > web > config.ini)
 ├── servidor.py          # Métricas del host: CPU, memoria, disco, temperaturas
 ├── ajustes.py           # Resumen de solo lectura de la configuración para «Ajustes»
@@ -391,6 +406,11 @@ DockerManager/
 | `GET` | `/api/system/host` | CPU / RAM / disco / temperatura de CPU |
 | `GET` | `/api/system/metrics` | Métricas detalladas del host: CPU por núcleo, carga, memoria, swap, E/S de disco, temperaturas, ventiladores, tiempo encendido |
 | `POST` | `/api/system/prune` | Limpieza del sistema |
+| `GET` | `/api/copias` | Copia en preparación o lista (`copia`, `null` si no hay) |
+| `GET` | `/api/copias/carpetas` | Contenedores y carpetas que se pueden copiar |
+| `POST` | `/api/copias` | Prepara una: `{"seleccion": [{"contenedor": "web", "rutas": ["/data"]}], "pausar": true, "configuracion": false}` |
+| `GET` | `/api/copias/{id}/descarga` | Descarga el `.tar.gz` |
+| `DELETE` | `/api/copias/{id}` | La cancela o la borra del servidor |
 | `GET` | `/api/limpieza` | Vista previa de imágenes/volúmenes viejos sin usar (`?dias=N`, por defecto el de `config.ini`) |
 | `POST` | `/api/limpieza` | Los borra: `{"dias": 30, "tipos": ["imagenes", "volumenes"]}` |
 | `GET` | `/api/actualizacion` | Versión instalada y publicada, y estado de la actualización (`?refrescar=1` salta la caché) |
@@ -401,6 +421,7 @@ DockerManager/
 | Método | Ruta | Descripción |
 |---|---|---|
 | `GET` | `/api/conexiones` | Conexiones vistas en cada contenedor (`?contenedor=`, `?ip=`, `?direccion=entrante\|saliente`, `?limite=`). `activo`/`motivo` indican si el muestreo está en marcha. Cada fila incluye `ambito` (`lan`, `internet` o `docker`). |
+| `GET` | `/api/eventos` | Eventos de los contenedores, los más recientes primero (`?contenedor=`, `?limite=`) |
 | `GET` | `/api/auditoria` | Peticiones al panel agregadas (`peticiones`) y acciones individuales (`acciones`). Filtros: `?ip=`, `?contenedor=`, `?limite=` |
 
 #### Actividad
@@ -430,8 +451,25 @@ Ambos devuelven `activo: false` y `motivo` si la app no ve los procesos del host
 | Ruta | Descripción |
 |---|---|
 | `WS /ws/containers/{id}/logs` | Stream de logs en tiempo real |
+| `WS /ws/registros?contenedores=a,b` | Logs en vivo de varios contenedores, en lotes JSON |
 | `WS /ws/containers/{id}/stats` | Estadísticas CPU / RAM / red (~1 s de intervalo) |
 | `WS /ws/containers/{id}/exec` | Shell interactiva |
+
+### Copias de carpetas
+
+La sección **Copias** prepara un `.tar.gz` temporal en el servidor y el navegador lo descarga. Cada carpeta queda en `<contenedor>/<ruta dentro del contenedor>`, con sus dueños y permisos.
+
+- Cada contenedor se pausa mientras se lee, para no copiar a medias una base de datos en uso. El propio panel y los contenedores protegidos se copian en marcha.
+- El fichero va sin cifrar y puede llevar contraseñas. Descárgalo por el puerto HTTPS y guárdalo en un sitio seguro.
+- La copia del servidor se borra a la hora. Preparar una nueva sustituye a la anterior.
+- No hay botón para restaurar. Para devolver `/data` a `web`, ejecuta esto en la carpeta donde esté el fichero. Sobrescribe los ficheros con el mismo nombre y no borra los posteriores:
+
+```bash
+docker stop web
+docker run --rm --volumes-from web -v "$PWD":/copia:ro debian:12-slim \
+  tar -xzpf /copia/copia-web-20261216-105731.tar.gz --numeric-owner -C / --strip-components=1 web/data
+docker start web
+```
 
 ## 🤝 Contribuciones 🤝
 ---

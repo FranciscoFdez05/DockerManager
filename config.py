@@ -101,6 +101,7 @@ servidorRutaDisco = _get("servidor", "ruta_disco", "/")
 # conecta a cada contenedor y quién usa el panel, en DATA_DIR/registro.db.
 registroAuditoria = _getBool("registro", "auditoria", True)
 registroConexiones = _getBool("registro", "conexiones", True)
+registroEventos = _getBool("registro", "eventos", True)
 registroIntervaloConexiones = _getIntMinimo("registro", "intervalo_conexiones_segundos", 15, 1)
 registroRetencionDias = _get_int("registro", "retencion_dias", 30)
 registroVolcadoSegundos = _getIntMinimo("registro", "volcado_segundos", 10, 1)
@@ -114,11 +115,16 @@ actividadMaxConexiones = _getIntMinimo("actividad", "max_conexiones", 1000, 1)
 CLEANUP_DEFAULT_DAYS = _get_int("limpieza", "dias_por_defecto", 30)
 CLEANUP_MAX_DAYS = _get_int("limpieza", "dias_maximos", 3650)
 
+# Vista «Copias» (copias.py): lo que se conserva una copia lista para descargar
+# y el espacio que nunca se toca, para que una copia no llene el disco.
+copiasCaducidadMinutos = _getIntMinimo("copias", "caducidad_minutos", 60, 1)
+copiasEspacioLibreMinimoMb = _getIntMinimo("copias", "espacio_libre_minimo_mb", 1024, 0)
+
 # Telegram (telegrama.py / avisos.py). El token y los IDs autorizados se leen
 # solo del entorno (.env), nunca de config.ini: ese archivo se publica en el repo.
 telegramToken = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 telegramIdsPermitidos = os.getenv("TELEGRAM_IDS_PERMITIDOS", "").strip()
-telegramCategorias = _get("telegram", "notificar", "sistema, contenedores, seguridad, actualizaciones, recursos")
+telegramCategorias = _get("telegram", "notificar", "sistema, contenedores, seguridad, actualizaciones, recursos, logs")
 telegramTimeout = _get_int("telegram", "timeout_segundos", 10)
 telegramIntervalo = _get_int("telegram", "intervalo_segundos", 60)
 telegramDiscoAviso = _get_int("telegram", "disco_aviso_pct", 90)

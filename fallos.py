@@ -39,6 +39,11 @@ _patronPalabras = re.compile(
 _patronTraza = re.compile(r"^\s*(?:\w[\w ]*\+ )?(?:Exception Group )?Traceback \(most recent call last\)")
 
 
+def quitarAnsi(texto: str) -> str:
+    """Quita los códigos de color y cursor de la salida de un contenedor."""
+    return _patronAnsi.sub("", texto)
+
+
 def _nivelJson(mensaje: str) -> str | int | None:
     """Nivel de una línea de log en JSON (Caddy, Pino, Docker...), o ``None`` si no lo hay."""
     if not mensaje.startswith("{"):
@@ -85,15 +90,16 @@ def esFallo(mensaje: str) -> bool:
     return _patronPalabras.search(mensaje) is not None
 
 
-def filtrarFallos(lineas: Iterable[str]) -> Iterator[str]:
-    """Deja solo las líneas con fallos, con sus trazas completas.
+def marcarFallos(lineas: Iterable[str]) -> Iterator[tuple[str, bool]]:
+    """Indica de cada línea si es parte de un fallo. Sirve también con logs en vivo.
 
     Args:
         lineas: Líneas de ``docker logs --timestamps``.
 
     Yields:
-        Las líneas de fallo y las que las continúan: las sangradas y, en una
-        traza de Python, la última, que es la que dice la excepción.
+        ``(línea sin códigos ANSI, es fallo)``, sin las líneas vacías. Cuentan
+        como fallo las que lo continúan: las sangradas y, en una traza de
+        Python, la última, que es la que dice la excepción.
     """
     enFallo = False
     enTraza = False
@@ -105,15 +111,24 @@ def filtrarFallos(lineas: Iterable[str]) -> Iterator[str]:
         if _patronTraza.match(mensaje):
             enFallo = enTraza = True
         elif mensaje[0].isspace():
-            if not enFallo:
-                continue
+            pass  # continúa la anterior, sea fallo o no
         elif enTraza:
             enTraza = False
         else:
             enFallo = esFallo(mensaje)
-            if not enFallo:
-                continue
-        yield limpia
+        yield limpia, enFallo
+
+
+def filtrarFallos(lineas: Iterable[str]) -> Iterator[str]:
+    """Deja solo las líneas con fallos, con sus trazas completas (ver ``marcarFallos``).
+
+    Args:
+        lineas: Líneas de ``docker logs --timestamps``.
+
+    Yields:
+        Las líneas de fallo y las que las continúan.
+    """
+    return (linea for linea, fallo in marcarFallos(lineas) if fallo)
 
 
 def leerLogs(contenedor: Any) -> dict:

@@ -1,6 +1,6 @@
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.gzip import GZipMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import HTTPConnection
@@ -26,6 +26,7 @@ import servidor
 import limpieza
 import telegrama
 import avisos
+import menuTelegram
 import configTelegram
 import ajustes
 import seguridad
@@ -38,6 +39,9 @@ import procesos
 import trafico
 import fallos
 import estadoContenedor
+import copias
+import eventos
+import seguidorLogs
 import logging
 import sqlite3
 import time
@@ -51,9 +55,14 @@ async def lifespan(app: FastAPI):
     """Arranca y detiene los hilos de Telegram y del registro de actividad junto con la app."""
     _iniciarTelegram()
     _iniciarRegistro()
+    _iniciarEventos()
+    _iniciarCopias()
     # En un hilo: espera a que Caddy escuche sin retrasar el arranque.
     _servicioTls.convergerEnSegundoPlano()
     yield
+    _detenerCopias()
+    # Antes que el registro: es donde escribe.
+    _detenerEventos()
     _detenerRegistro()
     _detenerTelegram()
     dockerProveedor.cerrar()
@@ -230,6 +239,7 @@ _registro = registro.RegistroActividad(os.path.join(DATA_DIR, registro.nombreFic
                                        _nombresContenedores.resolver)
 _lectorProc = conexiones.LectorProc()
 _tareasRegistro: list[tareas.TareaPeriodica] = []
+_escuchaEventos: eventos.EscuchaEventos | None = None
 # None: la primera purga se hace en el primer volcado, sin depender del
 # uptime del host (time.monotonic() puede empezar cerca de 0).
 _purgaRegistro: dict[str, float | None] = {"ultima": None}
@@ -286,6 +296,24 @@ def _iniciarRegistro() -> None:
                                                      cfg_ini.registroIntervaloConexiones))
     for tarea in _tareasRegistro:
         tarea.iniciar()
+
+
+def _abrirEventos(desde: str):
+    # Cliente propio: la escucha retiene la conexión mientras la app esté en marcha.
+    return docker.from_env().events(decode=True, filters={"type": "container"}, since=desde)
+
+
+def _iniciarEventos() -> None:
+    """Arranca el historial de eventos de los contenedores (ver eventos.py)."""
+    global _escuchaEventos
+    if cfg_ini.registroEventos:
+        _escuchaEventos = eventos.EscuchaEventos(_abrirEventos, _registro.registrarEvento, _registro.ultimoEvento)
+        _escuchaEventos.iniciar()
+
+
+def _detenerEventos() -> None:
+    if _escuchaEventos is not None:
+        _escuchaEventos.detener()
 
 
 def _detenerRegistro() -> None:
@@ -1158,6 +1186,81 @@ def cleanup_run(body: dict):
         raise HTTPException(500, str(e))
 
 
+# ── Copias ────────────────────────────────────────────────────────────────────
+# Ver copias.py: se prepara un .tar.gz temporal con las carpetas elegidas y se
+# descarga en el equipo desde el que se usa el panel.
+intervaloCaducidadCopiasSegundos = 60
+_servicioCopias = copias.ServicioCopias(
+    docker.from_env, os.path.join(DATA_DIR, copias.nombreCarpeta), cfg_ini.copiasCaducidadMinutos * 60,
+    cfg_ini.copiasEspacioLibreMinimoMb * 1024**2, cfg_ini.contenedoresProtegidos,
+    # Dentro de Docker, el hostname es el principio del id del contenedor.
+    idPropio=socket.gethostname() if os.path.exists("/.dockerenv") else "",
+)
+_tareasCopias: list[tareas.TareaPeriodica] = []
+_codigosErrorCopias: dict[type[copias.ErrorCopia], int] = {
+    copias.SeleccionInvalida: 400,
+    copias.CopiaNoDisponible: 404,
+    copias.CopiaEnCurso: 409,
+}
+
+
+def _iniciarCopias() -> None:
+    _servicioCopias.recuperar()
+    _tareasCopias.append(tareas.TareaPeriodica("copias-caducidad", _servicioCopias.borrarCaducada,
+                                               intervaloCaducidadCopiasSegundos))
+    _tareasCopias[-1].iniciar()
+
+
+def _detenerCopias() -> None:
+    for tarea in _tareasCopias:
+        tarea.detener()
+    _tareasCopias.clear()
+    _servicioCopias.detener()
+
+
+@app.exception_handler(copias.ErrorCopia)
+def _errorCopia(request: Request, error: copias.ErrorCopia) -> JSONResponse:
+    return JSONResponse({"detail": str(error)}, status_code=_codigosErrorCopias.get(type(error), 500))
+
+
+@app.get("/api/copias")
+def backup_status() -> dict:
+    """Copia en preparación o lista para descargar; ``copia`` es null si no hay ninguna."""
+    return {"copia": _servicioCopias.estado(), "caducidadMinutos": cfg_ini.copiasCaducidadMinutos}
+
+
+@app.get("/api/copias/carpetas")
+def backup_folders() -> list[dict]:
+    """Contenedores con las carpetas montadas que se pueden copiar."""
+    return copias.carpetasDisponibles(get_docker().api.containers(all=True))
+
+
+@app.post("/api/copias", status_code=202)
+def backup_start(body: dict) -> dict:
+    """Empieza a preparar una copia (ver ``copias.ServicioCopias.iniciar``)."""
+    pausar, configuracion = body.get("pausar", True), body.get("configuracion", False)
+    if not isinstance(pausar, bool) or not isinstance(configuracion, bool):
+        raise HTTPException(400, "'pausar' y 'configuracion' deben ser true o false")
+    return {"copia": _servicioCopias.iniciar(body.get("seleccion"), pausar, configuracion)}
+
+
+@app.get("/api/copias/{ident}/descarga", response_class=FileResponse)
+def backup_download(ident: str) -> FileResponse:
+    """Descarga una copia lista. Se puede repetir hasta que caduque."""
+    ruta, nombre = _servicioCopias.descarga(ident)
+    # Content-Encoding explícito: si no, GZipMiddleware volvería a comprimir un
+    # .tar.gz y quitaría el tamaño, y el navegador no podría enseñar el avance.
+    return FileResponse(ruta, filename=nombre, media_type="application/gzip",
+                        headers={"Content-Encoding": "identity", "Cache-Control": "no-store"})
+
+
+@app.delete("/api/copias/{ident}")
+def backup_discard(ident: str) -> dict:
+    """Cancela la copia en preparación o borra la que está lista."""
+    _servicioCopias.descartar(ident)
+    return {"ok": True}
+
+
 # ── Actualización ─────────────────────────────────────────────────────────────
 # El desplegable de la versión de la cabecera. Ver actualizacion.py: la app solo
 # comprueba y deja la petición; actualiza el vigilante del host.
@@ -1179,6 +1282,7 @@ def update_request():
 # ── Telegram ──────────────────────────────────────────────────────────────────
 # Ver telegrama.py (conexión, lista blanca), avisos.py (qué se avisa) y
 # configTelegram.py (de dónde sale la configuración: .env > web > config.ini).
+# menuTelegram.py es el menú de botones que gestiona los contenedores.
 # Sin token e IDs no arranca nada.
 _telegram: telegrama.ServicioTelegram | None = None
 _vigilancia: avisos.Vigilancia | None = None
@@ -1187,10 +1291,24 @@ _almacenTelegram = configTelegram.AlmacenTelegram(os.path.join(DATA_DIR, configT
 _cerrojoTelegram = threading.Lock()
 
 
-def _avisar(categoria: str, texto: str, clave: str | None = None) -> None:
+def _avisar(categoria: str, texto: str, clave: str | None = None,
+            teclado: telegrama.Teclado | None = None) -> None:
     """Encola un aviso por Telegram si está activado. Nunca bloquea ni lanza."""
     if _telegram is not None:
-        _telegram.avisar(categoria, texto, clave)
+        _telegram.avisar(categoria, texto, clave, teclado)
+
+
+def _noDetenibleDesdeTelegram(idContenedor: str, nombre: str) -> bool:
+    """Si apagar el contenedor dejaría sin acceso: los protegidos y el propio DockerManager, que ejecuta el bot.
+
+    Docker pone el ID corto del contenedor como hostname, y docker-compose.yml no lo cambia.
+    """
+    equipo = socket.gethostname()
+    return _es_protegido(nombre) or (len(equipo) >= 12 and idContenedor.startswith(equipo))
+
+
+def _listarContenedoresTelegram() -> list[dict]:
+    return _all_container_infos(dockerProveedor.obtener(), marcarFinalizados=True)
 
 
 def _disco_pct() -> float:
@@ -1209,10 +1327,11 @@ def _construirTelegram(anterior: telegrama.ServicioTelegram | None = None) -> No
     """
     global _telegram, _vigilancia
     config = _configTelegram()
-    comandos = avisos.crearComandos(__version__, lambda: _all_container_infos(dockerProveedor.obtener(), marcarFinalizados=True),
-                                    host_stats)
+    menu = menuTelegram.MenuContenedores(_listarContenedoresTelegram, dockerProveedor.obtener,
+                                         _noDetenibleDesdeTelegram)
+    comandos = avisos.crearComandos(__version__, _listarContenedoresTelegram, host_stats, menu.lista)
     _telegram = telegrama.construir(config.token, config.idsTexto, config.categoriasTexto, comandos,
-                                    config.timeoutSegundos)
+                                    config.timeoutSegundos, menu)
     if _telegram is None:
         return
     _telegram.iniciar(anterior)
@@ -1224,7 +1343,11 @@ def _construirTelegram(anterior: telegrama.ServicioTelegram | None = None) -> No
         _vigilancia.vigilarEventos(
             lambda: docker.from_env().events(decode=True, filters={"type": "container"}),
             avisos.ProcesadorEventosDocker(config.reiniciosBucle, config.ventanaBucleMinutos * 60),
+            menuTelegram.tecladoAviso,
         )
+    if _telegram.acepta("logs"):
+        _vigilancia.comprobarPeriodicamente(
+            "logs", avisos.VigilanteLogs(dockerProveedor.obtener, menuTelegram.tecladoAviso).comprobar)
     if _telegram.acepta("recursos"):
         _vigilancia.comprobarPeriodicamente("recursos", avisos.VigilanteRecursos(
             servidor.lector.temperatura_cpu, _disco_pct, cfg_ini.servidorTempCritica, config.discoAvisoPct,
@@ -1487,6 +1610,17 @@ def audit_list(ip: str | None = None, contenedor: str | None = None, limite: int
             "retencion_dias": cfg_ini.registroRetencionDias, "peticiones": peticiones, "acciones": acciones}
 
 
+@app.get("/api/eventos")
+def events_list(contenedor: str | None = None, limite: int = _LIMITE_POR_DEFECTO) -> dict:
+    """Historial de eventos de los contenedores, los más recientes primero (ver eventos.py)."""
+    try:
+        filas = _registro.consultarEventos(contenedor, limite)
+    except sqlite3.Error as e:
+        raise HTTPException(500, f"No se pudo leer el historial de eventos: {e}")
+    return {"ok": True, "activo": cfg_ini.registroEventos,
+            "retencion_dias": cfg_ini.registroRetencionDias, "eventos": filas}
+
+
 # ── Actividad ─────────────────────────────────────────────────────────────────
 # Instancias compartidas: guardan la lectura anterior, de la que salen el uso de
 # CPU y la velocidad de red.
@@ -1576,6 +1710,38 @@ async def container_logs_ws(websocket: WebSocket, container_id: str):
         pass
     finally:
         stop_event.set()
+
+
+intervaloEnvioLogsSegundos = 0.25
+
+
+@app.websocket("/ws/registros")
+async def logs_feed_ws(websocket: WebSocket, contenedores: str = "") -> None:
+    """Logs en vivo de varios contenedores, en lotes JSON (ver seguidorLogs.py)."""
+    await websocket.accept()
+    if not _ws_auth(websocket):
+        await websocket.close(code=4001)
+        return
+    try:
+        seguidor = seguidorLogs.SeguidorLogs(docker.from_env, seguidorLogs.parsearContenedores(contenedores))
+    except seguidorLogs.SeleccionInvalida as e:
+        await websocket.close(code=4400, reason=str(e))
+        return
+    seguidor.iniciar()
+    # El navegador no envía nada: esta lectura solo termina cuando se va. Sin
+    # ella, con los contenedores en silencio, no se sabría y quedarían los hilos.
+    desconexion = asyncio.create_task(websocket.receive())
+    try:
+        while not desconexion.done():
+            lote = seguidor.tomar()
+            if lote:
+                await websocket.send_json(lote)
+            await asyncio.wait({desconexion}, timeout=intervaloEnvioLogsSegundos)
+    except (WebSocketDisconnect, RuntimeError):
+        pass  # se fue a mitad de un envío
+    finally:
+        desconexion.cancel()
+        seguidor.detener()
 
 
 @app.websocket("/ws/containers/{container_id}/stats")

@@ -3,6 +3,19 @@
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 `docker-update.sh` imprime la primera sección al actualizar.
 
+## [1.7.0] - 2026-12-16
+
+### Añadido
+- Menú de botones en el bot de Telegram. Al escribir `Dockers` salen los contenedores y, de cada uno, su estado, sus últimos logs, sus fallos y los botones para encenderlo, apagarlo o reiniciarlo. Apagar y reiniciar piden confirmación. Ni DockerManager ni su Caddy se pueden apagar desde ahí (`menuTelegram.py`).
+- Aviso de Telegram cuando aparecen errores en los logs de un contenedor en marcha, como mucho uno cada 30 minutos por contenedor. Es la categoría `logs`. Si guardaste las categorías desde la web, actívala en **Ajustes › Avisos**.
+- Los avisos de contenedores llevan botones para ver sus logs, sus fallos y su estado, y para reiniciarlo.
+- Sección **Eventos**: historial de arranques, paradas, caídas con su código de salida, faltas de memoria y cambios de salud de cada contenedor, por días y con filtro por contenedor y por problemas. No necesita Telegram y recupera lo ocurrido mientras la app estaba parada, si Docker aún lo recuerda. Se guarda lo mismo que el resto del registro (30 días) y se apaga con `[registro] eventos = false`. Endpoint `GET /api/eventos` (`eventos.py`).
+- Sección **Registros**: logs en vivo de hasta 20 contenedores, o de un grupo entero, mezclados por hora y con un color para cada uno. Tiene búsqueda, **Solo errores**, pausa y descarga de lo que se ve. Si un contenedor se reinicia, se siguen sus logs. WebSocket `/ws/registros` (`seguidorLogs.py`).
+- Sección **Copias**: eliges las carpetas importantes de uno o varios contenedores (volúmenes, carpetas del servidor montadas u otra ruta que escribas) y se descargan en el equipo desde el que usas el panel, en un `.tar.gz`. El fichero se prepara en una carpeta temporal del servidor y se borra solo a la hora (`[copias] caducidad_minutos`). Cada contenedor se pausa mientras se lee, para que una base de datos no quede a medias. La restauración es manual: ver el README (`copias.py`).
+
+### Cambiado
+- El bot ya no es de solo lectura: los IDs autorizados pueden controlar los contenedores. Revisa la lista en **Ajustes › Avisos**.
+
 ## [1.6.0] - 2026-12-15
 
 ### Añadido

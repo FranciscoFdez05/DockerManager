@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.6.0-blue" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.7.0-blue" alt="Version"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -94,8 +94,11 @@
 - Security alerts: successful login (with IP), IP lockout, password change and initial setup
 - New version published and update result (ok / failed with the script output)
 - Critical CPU temperature and disk almost full, with a recovery notice
-- Read-only commands: `/estado`, `/contenedores`, `/ayuda`
-- Only the user IDs in `TELEGRAM_IDS_PERMITIDOS` receive alerts or get answers, and only in a private chat. Messages from anyone else are dropped without reading their text or replying
+- New errors in the logs of running containers: at most one alert per container every 30 minutes, with the rest summed up in the next one. Detection is heuristic, so expect some false positives
+- Button menu: type `Dockers` (or `/dockers`) to list your containers, see their state, read their latest logs and failures, and start, stop or restart them. Stop and restart ask for confirmation, and container alerts carry the same buttons
+- DockerManager and its Caddy cannot be stopped from the bot, only restarted. Containers cannot be deleted from it
+- Text commands: `/estado`, `/contenedores`, `/ayuda`
+- Only the user IDs in `TELEGRAM_IDS_PERMITIDOS` receive alerts, get answers or can press buttons, and only in a private chat. Messages from anyone else are dropped without reading their text or replying
 - Long polling, no webhook: no extra port is exposed
 
 ### PWA
@@ -171,17 +174,20 @@ Everything is set in `config.ini`. Environment variables (`DATA_DIR`, `PORT`, `H
 | `servidor` | `temperatura_aviso` | `70` | Warning temperature (°C) when the sensor does not publish its own |
 | `servidor` | `temperatura_critica` | `85` | Critical temperature (°C) when the sensor does not publish its own |
 | `servidor` | `ruta_disco` | `/` | Path whose filesystem the Server view measures |
+| `copias` | `caducidad_minutos` | `60` | Minutes a finished backup stays on the server waiting to be downloaded |
+| `copias` | `espacio_libre_minimo_mb` | `1024` | Free disk space a backup must never eat into; it is cancelled if it would |
 | `registro` | `auditoria` | `true` | Log every request to the panel (IP, route, container, status) |
 | `registro` | `conexiones` | `true` | Sample the TCP connections of each container and of the host. Needs `pid: host` in `docker-compose.yml` |
+| `registro` | `eventos` | `true` | Keep the container event history |
 | `registro` | `intervalo_conexiones_segundos` | `15` | Sampling interval |
 | `registro` | `retencion_dias` | `30` | Days kept since an entry was last seen. `0` = never delete |
 | `registro` | `volcado_segundos` | `10` | How often buffered requests are written to disk |
 | `registro` | `max_filas` | `200000` | Row cap per table; the oldest rows are deleted first so a request flood cannot fill the disk. `0` = no cap |
 | `actividad` | `mostrar_argumentos` | `false` | Show the full command line of each process. It may contain passwords or tokens |
 | `actividad` | `max_conexiones` | `1000` | Maximum open connections sent to the browser. Totals and rankings count them all |
-| `telegram` | `notificar` | all | Alert categories: `sistema`, `contenedores`, `seguridad`, `actualizaciones`, `recursos` |
+| `telegram` | `notificar` | all | Alert categories: `sistema`, `contenedores`, `seguridad`, `actualizaciones`, `recursos`, `logs` |
 | `telegram` | `timeout_segundos` | `10` | Timeout of each Telegram API request |
-| `telegram` | `intervalo_segundos` | `60` | How often resources and updates are checked |
+| `telegram` | `intervalo_segundos` | `60` | How often resources, updates and container logs are checked |
 | `telegram` | `disco_aviso_pct` | `90` | Disk usage (%) that triggers an alert |
 | `telegram` | `reinicios_bucle` | `3` | Crashes of one container that count as a restart loop... |
 | `telegram` | `ventana_bucle_minutos` | `10` | ...within this many minutes |
@@ -196,6 +202,8 @@ Telegram is configured from **Settings → Alerts** in the web UI and applied wi
 4. Use **Send test** to check that messages arrive.
 
 The categories and thresholds can be changed from the same screen. Values saved from the web are stored in `telegram-config.json` in the data directory, with `0600` permissions, and take priority over `[telegram]` in `config.ini`. **Delete saved configuration** removes that file.
+
+Anyone who gets into an authorized Telegram account can stop your containers: turn on two-step verification there. Logs sent by the bot go through Telegram's servers without end-to-end encryption and may contain secrets. Each action is written to DockerManager's log with the user ID.
 
 If the token or the IDs change, the previously authorized IDs get a notice with the IP that made the change.
 
@@ -239,7 +247,7 @@ Caddy runs as root inside its container, like in the other two projects. The off
 ./docker-update.sh
 ```
 
-**From the web UI** — click the version badge in the header (`v1.6.0`) to open the update
+**From the web UI** — click the version badge in the header (`v1.7.0`) to open the update
 dropdown: installed vs. latest published version (read from `version.py` on the GitHub
 branch), **Check versions** and **Update now**. A dot appears on the badge when a new version
 is out. Both buttons open the update window, with both versions and the release notes of
@@ -286,6 +294,9 @@ The side menu picks which view fills the main area. Each view has its own URL (`
 - **System** — host and Docker daemon info.
 - **Server** — host status: CPU, memory, disk, temperatures and history chart. Running in the container, CPU, load, memory, disk I/O and temperatures are the host's (`/proc` and `/sys` are not isolated per container). Host network traffic and processes are not shown: in bridge mode the container only sees its own. Temperatures need a hardware sensor exposed in `/sys/class/hwmon`; virtual machines usually have none.
 - **Activity / Connections** — what is happening on the server right now, and the history of who connects to what.
+- **Eventos** — history of container starts, stops, crashes (with exit code), out-of-memory kills and health changes. Works without Telegram, and catches up on what happened while the app was down as long as Docker still remembers it.
+- **Registros** — live logs of up to 20 containers, or a whole group, merged by time, with search, errors only, pause and download. Errors are detected with the same heuristics as **Ver fallos**.
+- **Copias** — pick the folders worth keeping from each container (volumes, mounted host folders, or any other path you type) and download them to the machine you are browsing from. See [Folder backups](#folder-backups).
 - **Cleanup** — previews old unused images/volumes before deleting them, and holds the prune button. The default age is `[limpieza] dias_por_defecto` in `config.ini`.
 - **Settings** — at the bottom of the side menu. Read-only view of the configuration in force (`config.ini` and `.env`), grouped into *Account and security*, *HTTPS*, *Alerts*, *Updates* and *Server and cleanup*, plus the related actions: change password, Telegram test message, check/run update and open the Cleanup view. Values are still changed in `config.ini` / `.env` and applied on restart. The Telegram token is never sent to the browser, not even masked.
 
@@ -307,9 +318,13 @@ DockerManager/
 ├── install.sh           # Native installer (Ubuntu + systemd)
 ├── docker-update.sh    # Update + health check + auto-rollback
 ├── actualizacion.py     # Version check + update request for the host watcher
+├── eventos.py           # Container event history (starts, crashes, health)
+├── seguidorLogs.py      # Live logs of several containers at once
+├── copias.py            # Temporary .tar.gz with container folders, for download
 ├── limpieza.py          # Selective cleanup of old unused images and volumes
 ├── telegrama.py         # Telegram Bot API client, allow-list, alert queue
-├── avisos.py            # What gets notified and when; read-only bot commands
+├── avisos.py            # What gets notified and when; text bot commands
+├── menuTelegram.py      # Bot button menu: container state, logs and actions
 ├── configTelegram.py    # Telegram settings editable from the web (.env > web > config.ini)
 ├── servidor.py          # Host metrics: CPU, memory, disk, temperatures
 ├── ajustes.py           # Read-only configuration summary for the Settings screen
@@ -391,6 +406,11 @@ DockerManager/
 | `GET` | `/api/system/host` | CPU / RAM / disk / CPU temperature |
 | `GET` | `/api/system/metrics` | Detailed host metrics: CPU per core, load, memory, swap, disk I/O, temperatures, fans, uptime |
 | `POST` | `/api/system/prune` | System prune |
+| `GET` | `/api/copias` | Backup being prepared or ready (`copia`, `null` if none) |
+| `GET` | `/api/copias/carpetas` | Containers and the folders that can be backed up |
+| `POST` | `/api/copias` | Prepare one: `{"seleccion": [{"contenedor": "web", "rutas": ["/data"]}], "pausar": true, "configuracion": false}` |
+| `GET` | `/api/copias/{id}/descarga` | Download the `.tar.gz` |
+| `DELETE` | `/api/copias/{id}` | Cancel it or delete it from the server |
 | `GET` | `/api/limpieza` | Preview old unused images/volumes (`?dias=N`, default from `config.ini`) |
 | `POST` | `/api/limpieza` | Delete them: `{"dias": 30, "tipos": ["imagenes", "volumenes"]}` |
 | `GET` | `/api/actualizacion` | Installed / published version and update status (`?refrescar=1` skips the cache) |
@@ -401,6 +421,7 @@ DockerManager/
 | Method | Route | Description |
 |---|---|---|
 | `GET` | `/api/conexiones` | Connections seen per container (`?contenedor=`, `?ip=`, `?direccion=entrante\|saliente`, `?limite=`). `activo`/`motivo` explain whether sampling is running. Each row includes `ambito` (`lan`, `internet` or `docker`). |
+| `GET` | `/api/eventos` | Container events, newest first (`?contenedor=`, `?limite=`) |
 | `GET` | `/api/auditoria` | Requests to the panel, aggregated (`peticiones`), and individual actions (`acciones`). Filters: `?ip=`, `?contenedor=`, `?limite=` |
 
 #### Activity
@@ -430,8 +451,25 @@ Both return `activo: false` and `motivo` when the app cannot see the host proces
 | Route | Description |
 |---|---|
 | `WS /ws/containers/{id}/logs` | Real-time log stream |
+| `WS /ws/registros?contenedores=a,b` | Live logs of several containers, in JSON batches |
 | `WS /ws/containers/{id}/stats` | CPU / RAM / network stats (~1 s interval) |
 | `WS /ws/containers/{id}/exec` | Interactive shell |
+
+### Folder backups
+
+The **Copias** view builds a temporary `.tar.gz` on the server and the browser downloads it. Each folder is stored as `<container>/<path inside the container>`, keeping owners and permissions.
+
+- Each container is paused while it is read, so a database in use is not copied half-written. The panel itself and protected containers are copied while running.
+- The file is not encrypted and may contain passwords. Use the HTTPS port to download it, and keep it somewhere safe.
+- The server copy is deleted after an hour. Preparing a new backup replaces the previous one.
+- There is no restore button. To put `/data` back into `web`, run this from the folder that holds the file. It overwrites files with the same name and does not delete newer ones:
+
+```bash
+docker stop web
+docker run --rm --volumes-from web -v "$PWD":/copia:ro debian:12-slim \
+  tar -xzpf /copia/copia-web-20261216-105731.tar.gz --numeric-owner -C / --strip-components=1 web/data
+docker start web
+```
 
 ## 🤝 Contributions 🤝
 ---
