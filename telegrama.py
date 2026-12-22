@@ -59,7 +59,7 @@ tiposActualizacion = ["message", "callback_query"]
 prefijoMensajeNuevo = "+"
 maxCaracteresLinea = 300
 
-categoriasValidas = frozenset({"sistema", "contenedores", "seguridad", "actualizaciones", "recursos", "logs"})
+categoriasValidas = frozenset({"sistema", "contenedores", "seguridad", "actualizaciones", "recursos", "logs", "copias"})
 
 Boton = tuple[str, str]  # (texto, dato que devuelve Telegram al pulsarlo; 64 bytes como máximo)
 Teclado = list[list[Boton]]  # filas de botones

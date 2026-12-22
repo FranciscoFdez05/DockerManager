@@ -158,8 +158,8 @@ def test_el_panel_no_se_copia_la_propia_copia(crear, monkeypatch):
         "data": None, "data/config.json": b"{}", "data/copias-temporales/x.tar.gz": b"0" * 50})})
     servicio = crear(panel, idPropio=panel.id[:12])
     # La carpeta real del test no es /data: se comprueba la regla con la ruta de producción.
-    original = copias._contiene
-    monkeypatch.setattr(copias, "_contiene", lambda carpeta, ruta: original(
+    original = copias.contiene
+    monkeypatch.setattr(copias, "contiene", lambda carpeta, ruta: original(
         "/data/copias-temporales" if carpeta == servicio._carpeta else carpeta, ruta))
     servicio.iniciar(pedir("panel", "/data"))
     estado = esperar(servicio)

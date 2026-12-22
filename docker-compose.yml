@@ -75,9 +75,22 @@ services:
       # la app deja aquí la petición del botón «Actualizar» y el vigilante, que
       # corre fuera del contenedor, ejecuta docker-update.sh y deja el resultado.
       - ./data/actualizacion:/actualizacion
+      # Copias programadas: COPIAS_DIR del .env (un disco o un NAS ya montado en
+      # el servidor). Sin ella se guardan en el volumen de datos. Un montaje no
+      # puede ser opcional, así que se repite el buzón de arriba, que ya existe
+      # y es de tu usuario; la app sabe que no es para copias porque
+      # COPIAS_MONTADAS va vacía.
+      - ${COPIAS_DIR:-./data/actualizacion}:/copias
+      # Vista «Proyectos»: PROYECTOS_DIR del .env, la carpeta con tus
+      # docker-compose.yml. Dentro y fuera tiene que ser la MISMA ruta: Compose
+      # le pasa a Docker rutas absolutas, y Docker las busca en el servidor.
+      - ${PROYECTOS_DIR:-./data/actualizacion}:${PROYECTOS_DIR:-/proyectos}
     environment:
       - DATA_DIR=/data
       - ACTUALIZACION_DIR=/actualizacion
+      - COPIAS_DIR=${COPIAS_DIR:-}
+      - COPIAS_MONTADAS=${COPIAS_DIR:+/copias}
+      - PROYECTOS_DIR=${PROYECTOS_DIR:-}
       # Mismo puerto dentro del contenedor que el publicado fuera.
       - PORT=${PORT:-3080}
       # Puertos y LAN resueltos en el host por docker-up.sh y docker-update.sh

@@ -21,7 +21,8 @@ TOKEN_WEB = "222222222:WEB" + "w" * 32
 def cfg(**cambios):
     valores = dict(telegramToken="", telegramIdsPermitidos="", telegramCategorias="sistema, seguridad",
                    telegramTimeout=10, telegramIntervalo=60, telegramDiscoAviso=90,
-                   telegramReiniciosBucle=3, telegramVentanaBucleMinutos=10, PORT=3000)
+                   telegramReiniciosBucle=3, telegramVentanaBucleMinutos=10,
+                   telegramConsumoMemoria=90, telegramConsumoCpu=0, telegramConsumoMinutos=5, PORT=3000)
     valores.update(cambios)
     return SimpleNamespace(**valores)
 

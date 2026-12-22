@@ -34,6 +34,7 @@ botonesPorPagina = 10
 etiquetaProyecto = "com.docker.compose.project"
 lineasLog = 40
 lineasFallosMostradas = 25
+horasFallos = 24
 
 _patronDatos = re.compile(r"(?P<operacion>[a-zA-Z]+):(?P<argumento>[0-9a-f]{1,12})(?:\.(?P<pagina>\d{1,3}))?")
 _volverALista: Teclado = [[("« Contenedores", "lista:0")]]
@@ -198,7 +199,8 @@ class MenuContenedores:
         self._pantallas: dict[str, Callable[[Any], Respuesta]] = {
             "ficha": self._ficha,
             "logs": self._logs,
-            "fallos": self._fallos,
+            "fallos": self._fallosRecientes,
+            "fallosTodos": self._fallosTodos,
             "apagar": self._confirmarApagado,
             "reiniciar": self._confirmarReinicio,
         }
@@ -375,7 +377,13 @@ class MenuContenedores:
         return Respuesta(f"<b>Últimos logs de {escapar(contenedor.name)}</b>\n{cuerpo}",
                          self._tecladoTexto("logs", contenedor))
 
-    def _fallos(self, contenedor: Any) -> Respuesta:
+    def _fallosRecientes(self, contenedor: Any) -> Respuesta:
+        return self._fallos(contenedor, horasFallos)
+
+    def _fallosTodos(self, contenedor: Any) -> Respuesta:
+        return self._fallos(contenedor, None)
+
+    def _fallos(self, contenedor: Any, horas: int | None) -> Respuesta:
         partes = [f"<b>Fallos de {escapar(contenedor.name)}</b>"]
         salud = fallos.leerSalud(contenedor.attrs)
         if salud and salud["comprobaciones"]:
@@ -383,11 +391,17 @@ class MenuContenedores:
             partes.append(f"Healthcheck: {escapar(salud['estado'])}, {escapar(salud['seguidos'])} fallos seguidos. "
                           "Última salida fallida:")
             partes.append(bloquePre(ultima["salida"].splitlines() or ["(sin salida)"], limite=800))
-        logs = fallos.leerLogs(contenedor)
+        logs = fallos.leerLogs(contenedor, horas)
+        periodo = f" de las últimas {horas} horas" if horas else ""
         if logs["lineas"]:
             total = len(logs["lineas"]) + logs["omitidas"]
-            partes.append(f"Líneas de error en las últimas {logs['revisadas']} de log: {total}. Las más recientes:")
+            partes.append(f"Líneas de error en las últimas {logs['revisadas']} de log{periodo}: {total}. Las más recientes:")
             partes.append(bloquePre(logs["lineas"][-lineasFallosMostradas:], limite=2500))
         else:
-            partes.append(f"Sin errores en las últimas {logs['revisadas']} líneas de log.")
-        return Respuesta("\n".join(partes), self._tecladoTexto("fallos", contenedor))
+            partes.append(f"Sin errores en las últimas {logs['revisadas']} líneas de log{periodo}.")
+        corto = contenedor.id[:12]
+        if horas:
+            operacion, cambio = "fallos", ("Ver todos", f"fallosTodos:{corto}")
+        else:
+            operacion, cambio = "fallosTodos", (f"Últimas {horasFallos} horas", f"fallos:{corto}")
+        return Respuesta("\n".join(partes), [[cambio], *self._tecladoTexto(operacion, contenedor)])

@@ -25,7 +25,7 @@ import docker.errors
 import requests
 
 from conexiones import (EspacioRed, LectorProc, Muestreador, SocketTcp, entrante, estadoEscucha,
-                        estadosConexion, etiquetasIp, nombreServidor, saliente)
+                        estadosConexion, etiquetasIp, nombreContenedor, nombreServidor, saliente)
 from ritmos import CalculadorRitmo
 
 logger = logging.getLogger(__name__)
@@ -46,6 +46,11 @@ intervaloMinimoSegundos = 1.0
 # repite en cada refresco de la ventana.
 caducidadEspaciosSegundos = 10.0
 maxPorRanking = 20
+# Dónde están las conexiones de un contenedor (LectorTrafico.leerContenedor).
+redPropia = "propia"
+redServidor = "host"
+redCompartida = "compartida"
+redNinguna = "ninguna"
 # El tráfico de un puente o una VPN vuelve a pasar por la interfaz física.
 prefijosVirtuales = ("lo", "veth", "docker", "br-", "virbr", "cni", "flannel", "tun", "tap", "wg", "tailscale")
 
@@ -162,6 +167,35 @@ def ranking(abiertas: Iterable[ConexionAbierta], direccion: str) -> list[dict]:
     return filas
 
 
+def redesContenedores(crudos: Iterable[dict]) -> dict[str, tuple[str, str]]:
+    """Qué espacio de red usa cada contenedor.
+
+    Args:
+        crudos: Entradas de ``GET /containers/json``.
+
+    Returns:
+        Nombre -> (tipo de red, contenedor dueño del espacio). El dueño queda
+        vacío si no hay ninguno que leer.
+    """
+    lista = list(crudos)
+    nombres = {c.get("Id", ""): nombreContenedor(c) for c in lista}
+    redes = {}
+    for crudo in lista:
+        nombre = nombreContenedor(crudo)
+        modo = (crudo.get("HostConfig") or {}).get("NetworkMode") or ""
+        if modo == "host":
+            redes[nombre] = (redServidor, "")
+        elif modo == "none":
+            redes[nombre] = (redNinguna, "")
+        elif modo.startswith("container:"):
+            # Docker guarda el id aunque se haya creado con el nombre.
+            otro = modo.removeprefix("container:")
+            redes[nombre] = (redCompartida, nombres.get(otro, otro))
+        else:
+            redes[nombre] = (redPropia, nombre)
+    return redes
+
+
 def parsearInterfaces(texto: str) -> dict[str, ContadoresRed]:
     """Parsea ``/proc/<pid>/net/dev``.
 
@@ -228,6 +262,8 @@ class LectorTrafico:
         self._momentoEspacios: float | None = None
         self._espacios: list[EspacioRed] = []
         self._etiquetas: dict[str, str] = {}
+        self._redes: dict[str, tuple[str, str]] = {}
+        self._abiertas: list[ConexionAbierta] = []
 
     def leer(self) -> dict:
         """Conexiones abiertas, rankings por IP y velocidad de red.
@@ -244,12 +280,54 @@ class LectorTrafico:
             conexiones.ProcNoDisponible: Si no se ven los procesos del host.
         """
         with self._cerrojo:
-            if self._momento is None or self._reloj() - self._momento >= intervaloMinimoSegundos:
-                self._ultimo = self._leer()
-                # Después de leer: con Docker lento, los que esperaban el
-                # cerrojo aprovechan esta lectura en vez de repetirla.
-                self._momento = self._reloj()
-            return self._ultimo
+            return self._leerSiToca()
+
+    def leerContenedor(self, nombre: str, enMarcha: bool = True) -> dict:
+        """Conexiones abiertas y velocidad de red de un solo contenedor.
+
+        El tope de conexiones se aplica a las suyas: las de otros contenedores
+        no le quitan sitio.
+
+        Args:
+            nombre: Nombre del contenedor.
+            enMarcha: Si se sabe que está en marcha. Con ``True`` se vuelve a
+                preguntar a Docker cuando falta en la caché (acaba de arrancar).
+
+        Returns:
+            Diccionario con ``aviso``, ``tipo`` (``propia``, ``host``,
+            ``compartida`` o ``ninguna``; ``None`` si no se conoce), ``dueno``
+            (contenedor cuya red se lee), ``total``, ``conexiones``,
+            ``omitidas`` y ``velocidad`` (``None`` si no se lee su red).
+
+        Raises:
+            conexiones.ProcNoDisponible: Si no se ven los procesos del host.
+        """
+        with self._cerrojo:
+            if enMarcha and self._faltaEspacio(nombre):
+                self._momentoEspacios = None
+            datos = self._leerSiToca()
+            tipo, dueno = self._redes.get(nombre, (None, ""))
+            propias = [c for c in self._abiertas if dueno and c.contenedor == dueno]
+            visibles = propias[:self._maxConexiones]
+            velocidad = next((c for c in datos["contenedores"] if dueno and c["nombre"] == dueno), None)
+            return {"aviso": datos["aviso"], "tipo": tipo, "dueno": dueno, "total": len(propias),
+                    "conexiones": [self._fila(c) for c in visibles],
+                    "omitidas": len(propias) - len(visibles), "velocidad": velocidad}
+
+    def _faltaEspacio(self, nombre: str) -> bool:
+        if nombre not in self._redes:
+            return True
+        dueno = self._redes[nombre][1]
+        return bool(dueno) and all(e.nombre != dueno for e in self._espacios[1:])
+
+    def _leerSiToca(self) -> dict:
+        """Lectura nueva, o la anterior si es muy reciente. Con el cerrojo tomado."""
+        if self._momento is None or self._reloj() - self._momento >= intervaloMinimoSegundos:
+            self._ultimo = self._leer()
+            # Después de leer: con Docker lento, los que esperaban el
+            # cerrojo aprovechan esta lectura en vez de repetirla.
+            self._momento = self._reloj()
+        return self._ultimo
 
     def _leer(self) -> dict:
         self._lector.comprobar()
@@ -257,6 +335,7 @@ class LectorTrafico:
         # Las establecidas primero: si hay que recortar, que caigan las que se cierran.
         abiertas = sorted(self._conexiones(), key=lambda c: (c.estado != estadoEstablecida, c.contenedor,
                                                              c.direccion, c.ip, c.puerto))
+        self._abiertas = abiertas
         visibles = abiertas[:self._maxConexiones]
         return {"aviso": aviso, "totales": self._totales(abiertas), **self._velocidades(),
                 "entrantes": ranking(abiertas, entrante), "salientes": ranking(abiertas, saliente),
@@ -275,9 +354,11 @@ class LectorTrafico:
             logger.debug("Tráfico sin contenedores: %s", error)
             self._espacios = [EspacioRed(nombreServidor, 1)]
             self._etiquetas = {}
+            self._redes = {}
             self._momentoEspacios = None
             return "Docker no responde: solo se muestran los datos del propio servidor"
         self._etiquetas = etiquetasIp(crudos)
+        self._redes = redesContenedores(crudos)
         self._momentoEspacios = ahora
         return None
 

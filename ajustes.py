@@ -30,8 +30,9 @@ descripcionCategorias: dict[str, str] = {
     "contenedores": "Caída con error, OOM, unhealthy y bucle de reinicios",
     "logs": "Errores en los logs de contenedores en marcha (máximo un aviso cada 30 min por contenedor)",
     "seguridad": "Login correcto, IP bloqueada y cambio de contraseña",
-    "actualizaciones": "Versión nueva publicada y resultado de la actualización",
-    "recursos": "Temperatura de CPU crítica y disco lleno",
+    "actualizaciones": "Versión nueva de DockerManager o de tus imágenes, y resultado de la actualización",
+    "recursos": "Temperatura de CPU crítica, disco lleno y contenedores con mucho consumo",
+    "copias": "Una copia programada ha fallado",
 }
 
 
@@ -100,6 +101,9 @@ def _telegram(cfg: Any, activo: bool) -> dict[str, Any]:
         "intervaloSegundos": cfg.telegramIntervalo,
         "timeoutSegundos": cfg.telegramTimeout,
         "discoAvisoPct": cfg.telegramDiscoAviso,
+        "consumoMemoriaPct": cfg.telegramConsumoMemoria,
+        "consumoCpuPct": cfg.telegramConsumoCpu,
+        "consumoMinutos": cfg.telegramConsumoMinutos,
         "reiniciosBucle": cfg.telegramReiniciosBucle,
         "ventanaBucleMinutos": cfg.telegramVentanaBucleMinutos,
     }

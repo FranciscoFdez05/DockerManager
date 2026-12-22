@@ -9,10 +9,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Compose para la vista «Proyectos» (proyectosCompose.py), y Buildx para los
+# proyectos que construyen su imagen. Fijados por digest, como Caddy.
+COPY --from=docker/compose-bin:v5.8.1@sha256:37ba7d58d1177e10aa5a1bd0053aab6b8c4e09f20f24f5f27b5684bd430164cb /docker-compose /usr/local/bin/docker-compose
+COPY --from=docker/buildx-bin:0.39.1@sha256:65035f720fc63f266620394a62edcde2318b3611ceb50b77af984578d011a0d6 /buildx /usr/local/lib/docker/cli-plugins/docker-buildx
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY main.py config.py version.py actualizacion.py limpieza.py servidor.py telegrama.py menuTelegram.py avisos.py configTelegram.py ajustes.py seguridad.py tls.py clienteDocker.py registro.py conexiones.py auditoria.py tareas.py ritmos.py procesos.py trafico.py fallos.py estadoContenedor.py copias.py eventos.py seguidorLogs.py config.ini ./
+COPY main.py config.py version.py actualizacion.py limpieza.py servidor.py telegrama.py menuTelegram.py avisos.py configTelegram.py ajustes.py seguridad.py tls.py clienteDocker.py registro.py conexiones.py auditoria.py tareas.py ritmos.py procesos.py trafico.py fallos.py estadoContenedor.py copias.py eventos.py seguidorLogs.py copiasProgramadas.py almacenCopias.py restauracion.py imagenesNuevas.py consumo.py limites.py proyectosCompose.py totp.py config.ini ./
 COPY static/ ./static/
 
 # Usuario sin privilegios por defecto. docker-compose.yml lo sustituye por el

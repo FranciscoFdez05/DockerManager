@@ -411,6 +411,12 @@ def textoCambioPassword(ip: str) -> str:
     return f"<b>Contraseña cambiada</b>\nLa contraseña de DockerManager se ha cambiado desde <code>{escapar(ip)}</code>."
 
 
+def textoSegundoFactor(ip: str, activado: bool) -> str:
+    """Aviso de que se ha activado o desactivado la verificación en dos pasos."""
+    return (f"<b>Verificación en dos pasos {'activada' if activado else 'desactivada'}</b>\n"
+            f"Cambio hecho desde <code>{escapar(ip)}</code>.")
+
+
 def textoCambioTelegram(ip: str) -> str:
     """Aviso, por la configuración anterior, de que han cambiado el bot o los IDs autorizados."""
     return (f"<b>Configuración de Telegram cambiada</b>\nSe han cambiado el bot o los IDs autorizados "

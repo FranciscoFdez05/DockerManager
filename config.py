@@ -120,15 +120,37 @@ CLEANUP_MAX_DAYS = _get_int("limpieza", "dias_maximos", 3650)
 copiasCaducidadMinutos = _getIntMinimo("copias", "caducidad_minutos", 60, 1)
 copiasEspacioLibreMinimoMb = _getIntMinimo("copias", "espacio_libre_minimo_mb", 1024, 0)
 
+# Copias programadas (copiasProgramadas.py). En Docker, COPIAS_DIR del .env se
+# monta en /copias; sin ella se guardan en el volumen de datos de la app.
+copiasCarpeta = _get("copias", "carpeta", "", env="COPIAS_MONTADAS").strip()
+# Cómo se llama esa carpeta en el servidor, para enseñarla en la web.
+copiasCarpetaServidor = os.getenv("COPIAS_DIR", "").strip() or copiasCarpeta
+
+# Versiones nuevas de las imágenes en uso (imagenesNuevas.py).
+imagenesComprobar = _getBool("imagenes", "comprobar", True)
+imagenesHoras = _getIntMinimo("imagenes", "horas", 12, 1)
+
+# Histórico de CPU y memoria por contenedor (consumo.py), en DATA_DIR/consumo.db.
+consumoActivo = _getBool("consumo", "historico", True)
+consumoIntervalo = _getIntMinimo("consumo", "intervalo_segundos", 60, 10)
+consumoRetencionDias = _get_int("consumo", "retencion_dias", 30)
+
+# Vista «Proyectos» (proyectosCompose.py). La ruta tiene que ser la misma dentro
+# y fuera del contenedor.
+proyectosDir = _get("proyectos", "directorio", "", env="PROYECTOS_DIR").strip()
+
 # Telegram (telegrama.py / avisos.py). El token y los IDs autorizados se leen
 # solo del entorno (.env), nunca de config.ini: ese archivo se publica en el repo.
 telegramToken = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 telegramIdsPermitidos = os.getenv("TELEGRAM_IDS_PERMITIDOS", "").strip()
-telegramCategorias = _get("telegram", "notificar", "sistema, contenedores, seguridad, actualizaciones, recursos, logs")
+telegramCategorias = _get("telegram", "notificar", "sistema, contenedores, seguridad, actualizaciones, recursos, logs, copias")
 telegramTimeout = _get_int("telegram", "timeout_segundos", 10)
 telegramIntervalo = _get_int("telegram", "intervalo_segundos", 60)
 telegramDiscoAviso = _get_int("telegram", "disco_aviso_pct", 90)
 telegramReiniciosBucle = _get_int("telegram", "reinicios_bucle", 3)
+telegramConsumoMemoria = _get_int("telegram", "consumo_memoria_pct", 90)
+telegramConsumoCpu = _get_int("telegram", "consumo_cpu_pct", 0)
+telegramConsumoMinutos = _get_int("telegram", "consumo_minutos", 5)
 telegramVentanaBucleMinutos = _get_int("telegram", "ventana_bucle_minutos", 10)
 
 # Si DOCKER_HOST no esta ya definido, usar el socket configurado en el .ini

@@ -26,6 +26,7 @@ def configFalsa(**cambios):
         telegramToken=TOKEN, telegramIdsPermitidos="222, 111",
         telegramCategorias="sistema, seguridad", telegramTimeout=10, telegramIntervalo=60,
         telegramDiscoAviso=90, telegramReiniciosBucle=3, telegramVentanaBucleMinutos=10,
+        telegramConsumoMemoria=90, telegramConsumoCpu=0, telegramConsumoMinutos=5,
     )
     valores.update(cambios)
     return SimpleNamespace(**valores)

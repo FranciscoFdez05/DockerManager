@@ -8,7 +8,6 @@ let term = null;
 let fitAddon = null;
 let termResizeObserver = null;
 let statsChart = null;
-let currentProcId = null;
 let currentLogId = null;
 let currentLogName = null;
 let prevContainerStates = {};
@@ -33,7 +32,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     q(id).addEventListener('keydown', e => { if (e.key === 'Enter') doSetup(); })
   );
   // Enter en login
-  ['login-user','login-pass'].forEach(id =>
+  ['login-user','login-pass','login-code'].forEach(id =>
     q(id).addEventListener('keydown', e => { if (e.key === 'Enter') doLogin(); })
   );
 
@@ -78,16 +77,17 @@ document.addEventListener('click', e => {
 const DEFAULT_VIEW = 'contenedores';
 const VIEWS = {
   contenedores: { title: 'Contenedores', desc: 'Estado y acciones, agrupados por stack', open: refreshMiniStats, refresh: loadAll },
-  imagenes: { title: 'Imágenes', desc: 'Imágenes descargadas y quién las usa', refresh: loadAll },
+  imagenes: { title: 'Imágenes', desc: 'Imágenes descargadas y quién las usa', open: loadImageUpdates, refresh: () => { loadAll(); loadImageUpdates(); } },
   volumenes: { title: 'Volúmenes', desc: 'Datos persistentes de los contenedores', refresh: loadAll },
   redes: { title: 'Redes', desc: 'Redes definidas en Docker', refresh: loadAll },
+  proyectos: { title: 'Proyectos', desc: 'Edita y despliega tus proyectos de Docker Compose', open: () => openProjects(), close: () => closeProjects(), refresh: () => loadProjects() },
   servidor: { title: 'Servidor', desc: 'CPU, memoria, disco y temperaturas en vivo', open: openServer, close: closeServer, refresh: loadServerMetrics },
   actividad: { title: 'Actividad', desc: 'Procesos, conexiones abiertas y tráfico en tiempo real', open: openActivity, close: closeActivity, refresh: () => loadActivity(true) },
   eventos: { title: 'Eventos', desc: 'Qué les ha pasado a los contenedores y cuándo', open: openEvents, close: closeEvents, refresh: loadEvents },
   registros: { title: 'Registros', desc: 'Logs en vivo de varios contenedores a la vez', open: openFeed, close: closeFeed, refresh: openFeed },
   conexiones: { title: 'Conexiones', desc: 'Historial de quién se conecta a cada contenedor y al panel', open: openConnections, refresh: loadConnections },
   sistema: { title: 'Sistema', desc: 'Información de Docker y del host', open: openSystemInfo, refresh: openSystemInfo },
-  copias: { title: 'Copias', desc: 'Descarga en este equipo las carpetas importantes de los contenedores', open: openCopies, refresh: openCopies },
+  copias: { title: 'Copias', desc: 'Guarda las carpetas importantes de los contenedores: ahora o a una hora fija', open: openCopies, refresh: openCopies },
   limpieza: { title: 'Limpieza', desc: 'Imágenes y volúmenes que no usa ningún contenedor', open: openCleanup, refresh: loadCleanup },
 };
 let currentView = null;
@@ -743,12 +743,19 @@ async function doLogin() {
     const res = await fetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ username, password, codigo: q('login-code').value.trim() || undefined }),
     });
     const d = await res.json();
     if (!res.ok) {
       errEl.textContent = d.detail || 'Credenciales incorrectas';
       errEl.classList.remove('hidden');
+      if (d.requiereCodigo) {
+        // La contraseña es correcta: se conserva y solo falta el código.
+        q('login-code').value = '';
+        q('login-code').classList.remove('hidden');
+        q('login-code').focus();
+        return;
+      }
       q('login-pass').value = '';
       q('login-pass').focus();
       return;
@@ -944,6 +951,10 @@ function settingsAccount(d) {
         stRow('Usuario', null, stValue(c.usuario || '—')),
         stRow('Contraseña', 'Se guarda como hash bcrypt. Al cambiarla se avisa por Telegram si la categoría «seguridad» está activa.',
           '<button type="button" onclick="openChangePassword()">Cambiar contraseña</button>'),
+        stRow('Verificación en dos pasos', c.segundoFactor
+          ? `${stPill('Activada', 'ok')} Quedan ${esc(c.codigosRecuperacion)} códigos de recuperación.`
+          : `${stPill('Desactivada', 'warn')} Pide además un código del móvil al entrar. Recomendada: quien entra aquí controla todo el servidor.`,
+          `<button type="button" onclick="openTwoFactor(${!c.segundoFactor})">${c.segundoFactor ? 'Desactivar' : 'Activar'}</button>`),
       ]),
     }),
     stCard({
@@ -958,6 +969,75 @@ function settingsAccount(d) {
       ]),
     }),
   ];
+}
+
+// ── Ajustes: verificación en dos pasos ─────────────────────────────────────
+function openTwoFactor(enable) {
+  q('tf-body').innerHTML = `
+    <p class="modal-hint">${enable ? 'Necesitas una aplicación de verificación en el móvil: Google Authenticator, Aegis, 1Password, Bitwarden...'
+    : 'A partir de ahora se entrará solo con la contraseña.'}</p>
+    <input id="tf-pass" type="password" class="form-input" placeholder="Tu contraseña" aria-label="Tu contraseña" autocomplete="current-password" />
+    ${enable ? '' : '<input id="tf-code" class="form-input" placeholder="Código actual o de recuperación" aria-label="Código" autocomplete="one-time-code" />'}
+    <div id="tf-error" class="login-error hidden"></div>
+    <button class="${enable ? 'btn-green' : 'btn-red'}" onclick="${enable ? 'beginTwoFactor()' : 'disableTwoFactor()'}">${enable ? 'Continuar' : 'Desactivar'}</button>`;
+  showModal('twofa-modal');
+  q('tf-pass').focus();
+}
+
+function submitTwoFactor(event) {
+  if (event.key === 'Enter' && event.target.matches('input')) q('tf-body').querySelector('button').click();
+}
+
+// Vacía la ventana: el secreto y los códigos no deben quedarse en la página.
+function closeTwoFactor() {
+  closeModal('twofa-modal');
+  q('tf-body').innerHTML = '';
+}
+
+async function twoFactorRequest(step, body) {
+  q('tf-error').classList.add('hidden');
+  try {
+    const res = await fetch(`/api/auth/2fa/${step}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(await apiError(res));
+    return await res.json();
+  } catch (err) {
+    q('tf-error').textContent = err.message;
+    q('tf-error').classList.remove('hidden');
+    return null;
+  }
+}
+
+async function beginTwoFactor() {
+  const d = await twoFactorRequest('iniciar', { password: q('tf-pass').value });
+  if (!d) return;
+  q('tf-body').innerHTML = `
+    <p class="modal-hint">1. Escanea este código con la aplicación, o escribe la clave a mano.</p>
+    <img class="tf-qr" src="${esc(d.qr)}" alt="Código QR para la aplicación de verificación" />
+    <code class="tf-secret">${esc(d.secreto.match(/.{1,4}/g).join(' '))}</code>
+    <p class="modal-hint">2. Escribe el código de 6 cifras que te enseña.</p>
+    <input id="tf-code" class="form-input" inputmode="numeric" placeholder="123456" aria-label="Código de 6 cifras" autocomplete="one-time-code" />
+    <div id="tf-error" class="login-error hidden"></div>
+    <button class="btn-green" onclick="confirmTwoFactor()">Activar</button>`;
+  q('tf-code').focus();
+}
+
+async function confirmTwoFactor() {
+  const d = await twoFactorRequest('confirmar', { codigo: q('tf-code').value });
+  if (!d) return;
+  q('tf-body').innerHTML = `
+    <p><b>Activada.</b> Guarda estos códigos de recuperación fuera del móvil: cada uno sirve una vez para entrar si lo pierdes. No se volverán a mostrar.</p>
+    <pre class="tf-codes">${esc(d.codigosRecuperacion.join('\n'))}</pre>
+    <button class="btn-green" onclick="closeTwoFactor()">Ya los he guardado</button>`;
+  loadSettings();
+}
+
+async function disableTwoFactor() {
+  if (!await twoFactorRequest('desactivar', { password: q('tf-pass').value, codigo: q('tf-code').value })) return;
+  closeTwoFactor();
+  toast('Verificación en dos pasos desactivada', 'success');
+  loadSettings();
 }
 
 // ── Ajustes: HTTPS ─────────────────────────────────────────────────────────
@@ -1249,6 +1329,9 @@ function settingsAlerts(d) {
       ${stList([
         stRow('Disco lleno', 'Porcentaje de uso a partir del que se avisa.',
           `<span class="st-inline">${num('st-tg-disco', 'discoAvisoPct', t.discoAvisoPct)} %</span>`),
+        stRow('Consumo de un contenedor', 'Memoria: % de su límite, o de la RAM del servidor si no tiene. CPU: 100 es un núcleo. 0 = no avisar.',
+          `<span class="st-inline">RAM ${num('st-tg-ram', 'consumoMemoriaPct', t.consumoMemoriaPct)} % CPU ${num('st-tg-cpu', 'consumoCpuPct', t.consumoCpuPct)} %
+           durante ${num('st-tg-consumo-min', 'consumoMinutos', t.consumoMinutos)} min</span>`),
         stRow('Bucle de reinicios', 'Caídas de un mismo contenedor dentro de la ventana.',
           `<span class="st-inline">${num('st-tg-reinicios', 'reiniciosBucle', t.reiniciosBucle)} en
            ${num('st-tg-ventana', 'ventanaBucleMinutos', t.ventanaBucleMinutos)} min</span>`),
@@ -1398,6 +1481,7 @@ function saveTelegramAlerts() {
   const fields = {
     discoAvisoPct: 'st-tg-disco', reiniciosBucle: 'st-tg-reinicios', ventanaBucleMinutos: 'st-tg-ventana',
     intervaloSegundos: 'st-tg-intervalo', timeoutSegundos: 'st-tg-timeout',
+    consumoMemoriaPct: 'st-tg-ram', consumoCpuPct: 'st-tg-cpu', consumoMinutos: 'st-tg-consumo-min',
   };
   for (const [key, id] of Object.entries(fields)) {
     const value = Number(q(id).value);
@@ -1714,7 +1798,7 @@ function containerRow(c) {
   const logBtn   = icon(5, 'btn-accent', 'logs', 'Logs',      `openLogs('${c.id}','${esc(c.name)}')`);
   const statsBtn = icon(6, 'btn-accent', 'chart', 'Stats',     `openStats('${c.id}','${esc(c.name)}')`);
   const inspBtn  = icon(7, '',           'search', 'Inspect',   `openInspect('${c.id}','${esc(c.name)}')`);
-  const procsBtn = icon(8, '',           'list', 'Procesos',  `openProcs('${c.id}','${esc(c.name)}')`);
+  const procsBtn = icon(8, '',           'activity', 'En vivo: procesos y conexiones',  `openProcs('${c.id}','${esc(c.name)}')`);
   const termBtn  = icon(9, 'btn-yellow', 'terminal', 'Terminal',  `openTerminal('${c.id}','${esc(c.name)}')`);
   const rmBtn    = op(11, 'btn-red', 'trash', 'remove', 'Eliminar');
   const sep      = col => `<span class="act-sep" style="grid-column:${col}"></span>`;
@@ -1741,10 +1825,12 @@ function containerRow(c) {
     + (c.protegido
       ? `<span class="cell-lock" title="Es la entrada a esta web: no se puede detener, pausar ni eliminar desde aquí">${svgIcon('lock')}protegido</span>` : '');
   const service = tags ? `<div class="cell-sub">${tags}</div>` : '';
+  const newImage = c.imagen_nueva
+    ? '<div class="cell-sub"><span class="img-new" title="El registro tiene una versión más reciente de esta etiqueta. Para usarla hay que recrear el contenedor.">versión nueva</span></div>' : '';
 
   return `<tr data-name="${esc((c.name + ' ' + (c.project || '') + ' ' + c.image).toLowerCase())}" data-state="${isRunning || c.finalizado ? state : 'stopped'}" data-group="${esc(containerGroup(c))}">
     <td title="${esc(c.name)}"><span class="mono cell-name">${esc(c.name)}</span>${service}</td>
-    <td title="${esc(c.image)}"><span class="mono dim">${esc(shortImage(c.image))}</span></td>
+    <td title="${esc(c.image)}"><span class="mono dim">${esc(shortImage(c.image))}</span>${newImage}</td>
     <td><span class="status-dot ${cls}">${label}</span>${stateSub}</td>
     <td>${ports}</td>
     <td>${statsCell}</td>
@@ -1951,6 +2037,54 @@ function filterContainers() {
   });
 }
 
+// ── Versiones nuevas de las imágenes ───────────────────────────────────────
+let imageUpdatesTimer = null;
+
+async function loadImageUpdates() {
+  clearTimeout(imageUpdatesTimer);
+  try {
+    const res = await fetch('/api/imagenes-nuevas');
+    if (!res.ok) throw new Error(await apiError(res));
+    const d = await res.json();
+    paintImageUpdates(d);
+    if (d.comprobando) imageUpdatesTimer = setTimeout(loadImageUpdates, 2000);
+    else loadContainers();
+  } catch (err) {
+    q('image-updates').textContent = `No se pudo saber si hay versiones nuevas: ${err.message}`;
+  }
+}
+
+function imageUpdatesText(d) {
+  if (d.comprobando) return 'Consultando los registros…';
+  if (!d.comprobadoEn) return '';
+  const by = state => d.imagenes.filter(i => i.estado === state);
+  const fresh = by('nueva'), unknown = by('sin_comprobar');
+  const when = new Date(d.comprobadoEn * 1000).toLocaleString('es', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  return (fresh.length ? `Con versión nueva: ${fresh.map(i => i.imagen).join(', ')}` : 'Ninguna en uso tiene versión nueva')
+    + (unknown.length ? ` · ${unknown.length} sin comprobar` : '') + ` · ${when}`;
+}
+
+function paintImageUpdates(d) {
+  const el = q('image-updates');
+  el.textContent = imageUpdatesText(d);
+  el.title = d.imagenes.filter(i => i.motivo).map(i => `${i.imagen}: ${i.motivo}`).join('\n');
+  el.classList.toggle('has-new', d.imagenes.some(i => i.estado === 'nueva'));
+  q('image-updates-btn').disabled = d.comprobando;
+}
+
+async function checkImageUpdates() {
+  q('image-updates-btn').disabled = true;
+  try {
+    const res = await fetch('/api/imagenes-nuevas', { method: 'POST' });
+    if (!res.ok) throw new Error(await apiError(res));
+    q('image-updates').textContent = 'Consultando los registros…';
+    imageUpdatesTimer = setTimeout(loadImageUpdates, 1000);
+  } catch (err) {
+    toast(`Error: ${err.message}`, 'error');
+    q('image-updates-btn').disabled = false;
+  }
+}
+
 function renderImages(list) {
   data.images = list;
   const unused = list.filter(i => !i.used_by.length).length;
@@ -2145,47 +2279,101 @@ function downloadLogs() {
 
 // ── Fallos modal ───────────────────────────────────────────────────────────
 let faultsTarget = null;
+let faultsRequest = 0;
 
 function openFaults(id, name) {
   faultsTarget = id;
   q('faults-container-name').textContent = name;
+  q('faults-hours').value = '24'; // lo ya corregido no estorba al abrir
   showModal('faults-modal');
   loadFaults();
 }
 
 async function loadFaults() {
-  const id = faultsTarget;
+  const request = ++faultsRequest;
+  const hours = q('faults-hours').value;
   q('faults-health').textContent = 'Cargando...';
   q('faults-streak').textContent = '';
   q('faults-logs').textContent = '';
   q('faults-logs-note').textContent = '';
   try {
-    const res = await fetch(`/api/containers/${id}/fallos`);
+    const res = await fetch(`/api/containers/${faultsTarget}/fallos${hours ? `?horas=${hours}` : ''}`);
     const body = await res.json();
     if (!res.ok) throw new Error(body.detail || JSON.stringify(body));
-    if (faultsTarget !== id) return; // se ha abierto otro contenedor entretanto
-    paintFaults(body);
+    if (faultsRequest !== request) return; // se ha pedido otro contenedor o periodo entretanto
+    paintFaults(body, hours);
   } catch (err) {
-    if (faultsTarget === id) q('faults-health').textContent = `Error: ${err.message}`;
+    if (faultsRequest === request) q('faults-health').textContent = `Error: ${err.message}`;
   }
 }
 
-function paintFaults({ salud, logs }) {
+function paintFaults({ salud, logs }, hours) {
   const checks = salud ? salud.comprobaciones : [];
   q('faults-health').textContent = checks.length
     ? checks.map(c => `${new Date(c.fecha).toLocaleString('es')} · código ${c.codigo}\n${c.salida || '(sin salida)'}`).join('\n\n')
     : 'Sin comprobaciones fallidas.';
   q('faults-streak').textContent = salud && salud.seguidos ? plural(salud.seguidos, 'fallo seguido', 'fallos seguidos') : '';
 
-  q('faults-logs-note').textContent = `en las últimas ${logs.revisadas} líneas`
+  q('faults-logs-note').textContent = `${hours ? `últimas ${hours} horas, ` : ''}en las últimas ${logs.revisadas} líneas`
     + (logs.omitidas ? ` · ${plural(logs.omitidas, 'línea anterior omitida', 'líneas anteriores omitidas')}` : '');
   const out = q('faults-logs');
-  out.textContent = logs.lineas.length ? logs.lineas.join('\n') : 'Sin errores en los logs.';
+  out.textContent = logs.lineas.length ? logs.lineas.join('\n') : `Sin errores en los logs${hours ? ` en las últimas ${hours} horas` : ''}.`;
   out.scrollTop = out.scrollHeight;
+}
+
+// Histórico (consumo.py): la gráfica cambia de origen; las barras siguen en vivo.
+let statsTarget = null;
+
+async function setStatsRange(hours) {
+  const id = statsTarget;
+  const note = q('stats-note');
+  note.classList.add('hidden');
+  if (statsChart) { statsChart.destroy(); statsChart = null; }
+  if (!hours) { initChart(); return; }
+  try {
+    const res = await fetch(`/api/containers/${id}/consumo?horas=${hours}`);
+    if (!res.ok) throw new Error(await apiError(res));
+    const d = await res.json();
+    if (statsTarget !== id || q('stats-range').value !== hours) return; // cambió mientras llegaba
+    note.textContent = !d.activo ? 'El histórico está desactivado ([consumo] historico en config.ini).'
+      : !d.puntos.length ? 'Todavía no hay datos de este periodo.'
+        : `Media de cada ${Math.round(d.pasoSegundos / 60)} minutos; la línea fina es el pico de CPU. La memoria es el % de su límite. Los huecos son ratos parado.`;
+    note.classList.remove('hidden');
+    if (d.puntos.length) initHistoryChart(d);
+  } catch (err) {
+    note.textContent = `Error: ${err.message}`;
+    note.classList.remove('hidden');
+  }
+}
+
+// Mete un punto vacío donde falten datos para que la línea se corte.
+function historySeries({ puntos, pasoSegundos }) {
+  const rows = [];
+  puntos.forEach((p, i) => {
+    if (i && p[0] - puntos[i - 1][0] > pasoSegundos * 1.5) rows.push([puntos[i - 1][0] + pasoSegundos, null, null, null, null, 1]);
+    rows.push(p);
+  });
+  const pct = (used, limit) => (used == null || !limit ? null : +(used / limit * 100).toFixed(1));
+  return {
+    labels: rows.map(r => new Date(r[0] * 1000).toLocaleString('es', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })),
+    cpu: rows.map(r => r[1]), cpuMax: rows.map(r => r[2]), mem: rows.map(r => pct(r[3], r[5])),
+  };
+}
+
+function initHistoryChart(d) {
+  const s = historySeries(d);
+  const line = (label, data, color, width) => ({ label, data, borderColor: color, borderWidth: width, pointRadius: s.labels.length > 1 ? 0 : 3, tension: 0.2 });
+  const datasets = [line('CPU %', s.cpu, '#58a6ff', 2), line('Pico de CPU %', s.cpuMax, 'rgba(88,166,255,.4)', 1), line('RAM %', s.mem, '#3fb950', 2)];
+  // Con varios núcleos la CPU pasa de 100.
+  initChart({ labels: s.labels, datasets }, { suggestedMax: 100 },
+    { ticks: { color: '#8b949e', font: { size: 11 }, maxTicksLimit: 6, maxRotation: 0 }, grid: { display: false } });
 }
 
 // ── Stats modal ────────────────────────────────────────────────────────────
 function openStats(id, name) {
+  statsTarget = id;
+  q('stats-range').value = '';
+  q('stats-note').classList.add('hidden');
   q('stats-container-name').textContent = name;
   chartBuf.labels = []; chartBuf.cpu = []; chartBuf.mem = [];
   showModal('stats-modal');
@@ -2216,8 +2404,9 @@ function openStats(id, name) {
   statsWs.onerror = () => toast('Error conectando stats', 'error');
 }
 
+// closeModal llama a esta función: aquí no se la puede volver a llamar.
 function closeStatsModal() {
-  closeModal('stats-modal');
+  q('stats-modal').classList.add('hidden');
   if (statsWs) { statsWs.close(); statsWs = null; }
   if (statsChart) { statsChart.destroy(); statsChart = null; }
 }
@@ -2230,12 +2419,14 @@ function setBar(id, val, max) {
   el.className = `bar ${pct > 80 ? 'bar-danger' : pct > 50 ? 'bar-warn' : (id.includes('cpu') ? 'bar-cpu' : 'bar-mem')}`;
 }
 
-function initChart() {
+// Sin argumentos es la gráfica en vivo. La configuración va entera al crearla:
+// cambiar las opciones de un Chart ya creado puede acabar en recursión infinita.
+function initChart(data = null, yRange = { max: 100 }, xAxis = { display: false }) {
   const canvas = q('stats-chart');
   if (!canvas) return;
   statsChart = new Chart(canvas.getContext('2d'), {
     type: 'line',
-    data: {
+    data: data || {
       labels: chartBuf.labels,
       datasets: [
         { label: 'CPU %', data: chartBuf.cpu, borderColor: '#58a6ff',
@@ -2251,8 +2442,8 @@ function initChart() {
       animation: { duration: 0 },
       interaction: { mode: 'index', intersect: false },
       scales: {
-        x: { display: false },
-        y: { min: 0, max: 100,
+        x: xAxis,
+        y: { min: 0, ...yRange,
           ticks: { color: '#8b949e', font: { size: 11 }, callback: v => v + '%' },
           grid: { color: '#21262d' } },
       },
@@ -2273,7 +2464,7 @@ function pushChart(cpu, mem) {
   if (chartBuf.labels.length > MAX_CHART_PTS) {
     chartBuf.labels.shift(); chartBuf.cpu.shift(); chartBuf.mem.shift();
   }
-  if (statsChart) statsChart.update('none');
+  if (statsChart && !q('stats-range').value) statsChart.update('none');
 }
 
 // ── Inspect modal ──────────────────────────────────────────────────────────
@@ -2282,10 +2473,12 @@ async function openInspect(id, name) {
   q('inspect-body').innerHTML = '<p class="dim" style="padding:20px">Cargando...</p>';
   showModal('inspect-modal');
   try {
-    const [inspRes, netsRes] = await Promise.all([
+    const [inspRes, netsRes, limitsRes] = await Promise.all([
       fetch(`/api/containers/${id}/inspect`),
       fetch('/api/networks'),
+      fetch(`/api/containers/${id}/limites`),
     ]);
+    const limits = limitsRes.ok ? await limitsRes.json() : null;
     const d = await inspRes.json();
     const allNets = await netsRes.json();
 
@@ -2335,6 +2528,7 @@ async function openInspect(id, name) {
         <div class="inspect-section">
           <h3>Mounts</h3>${mounts}
         </div>
+        ${limits ? limitsHtml(id, limits) : ''}
         <div class="inspect-section full-width">
           <h3>Variables de entorno</h3>
           <div class="env-block">${envs}</div>
@@ -2343,6 +2537,48 @@ async function openInspect(id, name) {
   } catch (err) {
     q('inspect-body').innerHTML =
       `<p style="color:var(--red);padding:20px">Error: ${esc(err.message)}</p>`;
+  }
+}
+
+function limitsHtml(id, l) {
+  if (l.protegido) return '<div class="inspect-section"><h3>Límites</h3><span class="dim">Contenedor protegido: no se pueden cambiar desde aquí.</span></div>';
+  const policies = ['no', 'on-failure', 'unless-stopped', 'always'];
+  return `<div class="inspect-section">
+    <h3>Límites y reinicio</h3>
+    <div class="limits-form">
+      <label>Memoria (MB) <input id="lim-mem" type="number" min="6" max="${esc(l.memoriaServidorMb)}" class="form-input" value="${esc(l.memoriaMb ?? '')}" data-old="${esc(l.memoriaMb ?? '')}" placeholder="Sin límite" /></label>
+      <label>CPU (núcleos) <input id="lim-cpu" type="number" min="0.01" max="${esc(l.cpusServidor)}" step="0.01" class="form-input" value="${esc(l.cpus ?? '')}" data-old="${esc(l.cpus ?? '')}" placeholder="Sin límite" /></label>
+      <label>Reinicio <select id="lim-policy" class="form-input" data-old="${esc(l.politica)}" onchange="q('lim-retries-wrap').classList.toggle('hidden', this.value !== 'on-failure')">
+        ${policies.map(p => `<option ${p === l.politica ? 'selected' : ''}>${p}</option>`).join('')}</select></label>
+      <label id="lim-retries-wrap" class="${l.politica === 'on-failure' ? '' : 'hidden'}">Reintentos (0 = sin tope) <input id="lim-retries" type="number" min="0" max="1000" class="form-input" value="${esc(l.reintentos)}" data-old="${esc(l.reintentos)}" /></label>
+    </div>
+    <p class="modal-hint">Se aplican al momento, sin reiniciar.${l.compose ? ' Al volver a desplegar con Compose mandan los valores de su fichero.' : ''}</p>
+    <button class="btn-green btn-xs" onclick="saveLimits('${id}')">Aplicar</button>
+  </div>`;
+}
+
+async function saveLimits(id) {
+  const changed = el => el.value !== el.dataset.old;
+  const number = el => (el.value === '' ? null : Number(el.value));
+  const body = {};
+  if (changed(q('lim-mem'))) body.memoriaMb = number(q('lim-mem'));
+  if (changed(q('lim-cpu'))) body.cpus = number(q('lim-cpu'));
+  const onFailure = q('lim-policy').value === 'on-failure';
+  if (changed(q('lim-policy')) || (onFailure && changed(q('lim-retries')))) {
+    body.politica = q('lim-policy').value;
+    body.reintentos = onFailure ? Number(q('lim-retries').value) : 0;
+  }
+  if (!Object.keys(body).length) { toast('No has cambiado nada', 'info'); return; }
+  try {
+    const res = await fetch(`/api/containers/${id}/limites`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(await apiError(res));
+    const { avisos } = await res.json();
+    toast(avisos.length ? `Aplicado, con avisos: ${avisos.join('; ')}` : 'Límites aplicados', avisos.length ? 'info' : 'success');
+    openInspect(id, q('inspect-container-name').textContent);
+  } catch (err) {
+    toast(`Error: ${err.message}`, 'error');
   }
 }
 
@@ -2386,28 +2622,213 @@ function kv(label, value) {
   return `<div class="kv"><span class="kv-k">${esc(label)}</span><span class="kv-v">${esc(String(value ?? '—'))}</span></div>`;
 }
 
-// ── Processes modal ────────────────────────────────────────────────────────
-async function openProcs(id, name) {
-  currentProcId = id;
+// ── Ventana «En vivo» de un contenedor ─────────────────────────────────────
+// Procesos y conexiones de un solo contenedor (/api/containers/{id}/actividad),
+// más un historial de lo que aparece y desaparece mientras está abierta. Es un
+// muestreo: lo que empieza y acaba entre dos lecturas no se ve.
+const LIVE_REFRESH_MS = 1500;
+const LIVE_MAX_EVENTS = 300;
+// Tiempo que se resalta una fila recién aparecida.
+const LIVE_FRESH_MS = 5000;
+// Estados del kernel en los que la conexión sigue en uso; en los demás se está cerrando.
+const LIVE_OPEN_STATES = new Set(['ESTABLISHED', 'SYN_RECV']);
+const LIVE_STATE_NAMES = {
+  ESTABLISHED: 'Abierta', SYN_RECV: 'Abriéndose', FIN_WAIT1: 'Cerrándose', FIN_WAIT2: 'Cerrándose',
+  CLOSING: 'Cerrándose', LAST_ACK: 'Cerrándose', CLOSE_WAIT: 'Cerrada por el otro', TIME_WAIT: 'Recién cerrada',
+};
+const live = { id: null, timer: null, seq: 0, tab: 'procesos', paused: false, data: null, events: [], fresh: new Map() };
+
+function openProcs(id, name) {
+  closeLive();
+  Object.assign(live, { id, tab: 'procesos', paused: false, data: null, events: [], fresh: new Map() });
   q('proc-container-name').textContent = name;
-  q('proc-body').innerHTML = '<p class="dim" style="padding:20px">Cargando...</p>';
+  q('live-pause').textContent = 'Pausar';
+  q('live-updated').textContent = '';
   showModal('proc-modal');
-  await fetchProcs(id);
+  setLiveTab('procesos');
+  loadLive();
 }
 
-async function refreshProcs() { if (currentProcId) await fetchProcs(currentProcId); }
+function closeLive() {
+  clearTimeout(live.timer);
+  live.seq++; // descarta la respuesta que siga en camino
+  live.id = null;
+}
 
-async function fetchProcs(id) {
+function toggleLivePause() {
+  live.paused = !live.paused;
+  q('live-pause').textContent = live.paused ? 'Reanudar' : 'Pausar';
+  clearTimeout(live.timer);
+  live.seq++;
+  if (!live.paused) loadLive();
+}
+
+// La siguiente lectura se programa al acabar esta: no se acumulan si el servidor va lento.
+async function loadLive() {
+  const seq = ++live.seq;
+  try {
+    const res = await fetch(`/api/containers/${live.id}/actividad`);
+    if (!res.ok) throw new Error(await apiError(res));
+    const next = await res.json();
+    if (seq !== live.seq) return;
+    const now = Date.now();
+    if (live.data?.activo && next.activo) {
+      const { events, fresh } = liveChanges(live.data, next);
+      const time = clockTime();
+      live.events = [...events.map(e => ({ ...e, time })), ...live.events].slice(0, LIVE_MAX_EVENTS);
+      fresh.forEach(key => live.fresh.set(key, now));
+    }
+    live.fresh.forEach((since, key) => { if (now - since > LIVE_FRESH_MS) live.fresh.delete(key); });
+    live.data = next;
+    q('live-updated').textContent = 'Actualizado ' + clockTime();
+    renderLive();
+  } catch (err) {
+    if (seq !== live.seq) return;
+    q('live-updated').textContent = 'Error: ' + err.message;
+    if (!live.data) renderLive(err.message);
+  }
+  if (live.id && !live.paused) live.timer = setTimeout(loadLive, LIVE_REFRESH_MS);
+}
+
+function liveProcKey(p) { return `p:${p.pid}`; }
+function liveConnKey(c) { return `c:${c.direccion}|${c.ip}|${c.puerto}|${c.puertoCliente}`; }
+
+function liveConnText(c) {
+  const peer = c.origen ? `${c.ip} (${c.origen})` : c.ip;
+  return c.direccion === 'entrante' ? `${peer} → puerto ${c.puerto}` : `hacia ${peer}, puerto ${c.puerto}`;
+}
+
+// Diferencias entre dos lecturas: qué procesos y conexiones han aparecido y
+// cuáles han terminado. No toca el DOM.
+function liveChanges(prev, next) {
+  const events = [], fresh = [];
+  const add = (kind, what, text) => events.push({ kind, what, text });
+
+  const before = new Map(prev.procesos.map(p => [p.pid, p]));
+  const after = new Map(next.procesos.map(p => [p.pid, p]));
+  after.forEach((p, pid) => {
+    const old = before.get(pid);
+    if (!old) {
+      fresh.push(liveProcKey(p));
+      add('new', 'Proceso nuevo', `${p.argumentos || p.nombre} (PID ${pid})`);
+    } else if (old.nombre !== p.nombre) {
+      add('info', 'Proceso', `${old.nombre} pasa a ejecutar ${p.nombre} (PID ${pid})`);
+    }
+  });
+  before.forEach((p, pid) => {
+    if (!after.has(pid)) add('end', 'Proceso terminado', `${p.argumentos || p.nombre} (PID ${pid})`);
+  });
+
+  // Con Docker caído o la lista recortada faltan conexiones que siguen abiertas:
+  // compararlas daría cierres falsos.
+  const partial = r => r.aviso || r.omitidas || !r.dueno;
+  if (partial(prev.red) || partial(next.red)) return { events, fresh };
+  const connsBefore = new Map(prev.red.conexiones.map(c => [liveConnKey(c), c]));
+  const connsAfter = new Map(next.red.conexiones.map(c => [liveConnKey(c), c]));
+  const isOpen = c => Boolean(c) && LIVE_OPEN_STATES.has(c.estado);
+  connsAfter.forEach((c, key) => {
+    const old = connsBefore.get(key);
+    if (!old) fresh.push(key);
+    if (isOpen(c) && !isOpen(old)) add('new', `Conexión ${c.direccion}`, liveConnText(c));
+    else if (!old) add('info', `Conexión ${c.direccion} breve`, `${liveConnText(c)} (ya cerrada)`);
+  });
+  connsBefore.forEach((c, key) => {
+    if (isOpen(c) && !isOpen(connsAfter.get(key))) add('end', 'Conexión cerrada', liveConnText(c));
+  });
+  return { events, fresh };
+}
+
+function setLiveTab(tab) {
+  live.tab = tab;
+  document.querySelectorAll('#proc-modal .conn-tab').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === tab);
+    b.setAttribute('aria-selected', b.dataset.tab === tab);
+  });
+  q('live-top-refresh').classList.toggle('hidden', tab !== 'comandos');
+  q('live-body').classList.toggle('hidden', tab === 'comandos');
+  q('live-top').classList.toggle('hidden', tab !== 'comandos');
+  if (tab === 'comandos') loadLiveTop(); else renderLive();
+}
+
+function renderLive(error = '') {
+  const d = live.data;
+  if (!d) {
+    q('live-cards').innerHTML = '';
+    q('live-body').innerHTML = error ? `<p class="act-warn">Error: ${esc(error)}</p>` : '<p class="dim">Cargando...</p>';
+    return;
+  }
+  if (!d.activo) {
+    q('live-cards').innerHTML = '';
+    q('live-body').innerHTML = `<p class="act-warn">No se puede ver la actividad en vivo: ${esc(d.motivo)}</p>` +
+      '<p class="dim">La pestaña «Comandos» sí funciona.</p>';
+    return;
+  }
+  const { consumo, red } = d;
+  const isOpen = c => LIVE_OPEN_STATES.has(c.estado);
+  q('live-cards').innerHTML = srvCard('CPU', actPct(consumo?.cpu), '100 % es un núcleo') +
+    srvCard('RAM', fmtBytes(consumo?.memoria ?? 0), 'suma de sus procesos') +
+    srvCard('Procesos', d.procesos.length, plural(d.procesos.reduce((n, p) => n + p.hilos, 0), 'hilo', 'hilos')) +
+    srvCard('Conexiones', red.dueno ? red.total : '—', red.dueno ? `${red.conexiones.filter(isOpen).length} abiertas ahora` : 'sin red propia') +
+    srvCard('Recibe', fmtRate(red.velocidad?.recibidosBps), 'por la red') +
+    srvCard('Envía', fmtRate(red.velocidad?.enviadosBps), 'por la red');
+  q('live-body').innerHTML = { procesos: renderLiveProcs, conexiones: renderLiveConns, cambios: renderLiveEvents }[live.tab]?.(d) ?? '';
+}
+
+function liveRow(key) { return live.fresh.has(key) ? '<tr class="live-new">' : '<tr>'; }
+
+function renderLiveProcs(d) {
+  if (!d.procesos.length) return `<p class="dim">Sin procesos: el contenedor está ${esc(STATUS_LABELS[d.estado] || d.estado)}.</p>`;
+  const rows = [...d.procesos].sort((a, b) => (b.cpu || 0) - (a.cpu || 0) || a.pid - b.pid).map(p => {
+    const detail = p.argumentos || p.nombre;
+    return `${liveRow(liveProcKey(p))}${actNum(p.pid)}<td class="mono" title="${esc(detail)}">${esc(detail)}</td><td>${actUser(p.uid)}</td>` +
+      `${actNum(actPct(p.cpu))}${actNum(fmtBytes(p.memoria))}${actNum(p.hilos)}<td>${esc(ACT_STATES[p.estado] || p.estado)}</td>${actNum(actAge(p.segundos))}</tr>`;
+  }).join('');
+  const hint = d.argumentos ? '' : '<p class="modal-hint">Aquí solo sale el nombre de cada proceso. La línea completa está en «Comandos» y puede llevar contraseñas.</p>';
+  return hint + actTable([['PID', 1], ['Proceso', 0, 1], ['Usuario'], ['CPU', 1], ['RAM', 1], ['Hilos', 1], ['Estado'], ['Antigüedad', 1]], rows);
+}
+
+function liveNetNote(red) {
+  if (red.aviso) return red.aviso;
+  if (!red.tipo) return 'Docker todavía no ha dado los datos de red de este contenedor.';
+  if (red.tipo === 'host') return 'Este contenedor usa la red del servidor: sus conexiones no se distinguen de las del resto. Están en Actividad › Conexiones, en «servidor».';
+  if (red.tipo === 'ninguna') return 'Este contenedor no tiene red.';
+  if (red.tipo === 'compartida') return `Comparte la red de «${red.dueno}»: se ven las conexiones de los dos.`;
+  if (red.omitidas) return `Se muestran ${red.conexiones.length} conexiones; ${red.omitidas} quedan fuera por el tope de config.ini, y los cambios no las siguen.`;
+  return '';
+}
+
+function renderLiveConns({ red }) {
+  const note = liveNetNote(red);
+  const noteHtml = note ? `<p class="act-warn live-note">${esc(note)}</p>` : '';
+  if (!red.conexiones.length) return noteHtml + (red.dueno ? '<p class="dim">Ninguna conexión TCP en este momento.</p>' : '');
+  const rows = red.conexiones.map(c => `${liveRow(liveConnKey(c))}<td>${c.direccion === 'entrante' ? 'Entra' : 'Sale'}</td>${actIp(c)}` +
+    `<td>${actScope(c.ambito)}</td>${actNum(c.puerto)}${actNum(c.puertoCliente)}` +
+    `<td title="${esc(c.estado)}">${esc(LIVE_STATE_NAMES[c.estado] || c.estado)}</td></tr>`).join('');
+  return noteHtml + actTable([['Dirección'], ['IP', 0, 1], ['Red'], ['Puerto', 1], ['Puerto cliente', 1], ['Estado']], rows);
+}
+
+function renderLiveEvents() {
+  const hint = '<p class="modal-hint">Lo que ha cambiado desde que abriste esta ventana. Lo que dura menos de 2 segundos puede no aparecer.</p>';
+  if (!live.events.length) return hint + '<p class="dim">Sin cambios todavía.</p>';
+  return `${hint}<ul class="live-events">${live.events.map(e =>
+    `<li class="live-${e.kind}"><time class="mono dim">${e.time}</time><strong>${esc(e.what)}</strong><span class="mono">${esc(e.text)}</span></li>`).join('')}</ul>`;
+}
+
+// «Comandos» es docker top: enseña la línea completa y no necesita pid: host.
+async function loadLiveTop() {
+  const id = live.id;
+  const box = q('live-top');
+  box.innerHTML = '<p class="dim">Cargando...</p>';
   try {
     const res = await fetch(`/api/containers/${id}/processes`);
-    if (!res.ok) { const b = await res.json(); throw new Error(b.detail || `HTTP ${res.status}`); }
+    if (!res.ok) throw new Error(await apiError(res));
     const d = await res.json();
+    if (id !== live.id) return;
     const header = `<tr>${(d.titles || []).map(t => `<th>${esc(t)}</th>`).join('')}</tr>`;
     const rows = (d.processes || []).map(p => `<tr>${p.map(c => `<td>${esc(c)}</td>`).join('')}</tr>`).join('');
-    q('proc-body').innerHTML =
-      `<div class="table-wrapper"><table><thead>${header}</thead><tbody>${rows}</tbody></table></div>`;
+    box.innerHTML = `<div class="table-wrapper"><table><thead>${header}</thead><tbody>${rows}</tbody></table></div>`;
   } catch (err) {
-    q('proc-body').innerHTML = `<p style="color:var(--red);padding:20px">Error: ${esc(err.message)}</p>`;
+    if (id === live.id) box.innerHTML = `<p class="act-warn">Error: ${esc(err.message)}</p>`;
   }
 }
 
@@ -3143,6 +3564,7 @@ const copyState = { containers: [], selected: new Map(), job: null, mine: null, 
 async function openCopies() {
   if (!copyState.containers.length) q('copy-list').innerHTML = '<span class="dim">Cargando...</span>';
   pollCopy();
+  loadSchedules();
   try {
     const res = await fetch('/api/copias/carpetas');
     if (!res.ok) throw new Error(await apiError(res));
@@ -3231,6 +3653,7 @@ function updateCopyCount() {
   const total = copySelection().reduce((n, s) => n + s.rutas.length, 0);
   const btn = q('copy-start-btn');
   btn.disabled = !total || copyBusy();
+  q('copy-schedule-btn').disabled = !total;
   btn.textContent = total ? `Preparar copia (${plural(total, 'carpeta', 'carpetas')})` : 'Preparar copia';
 }
 
@@ -3268,7 +3691,9 @@ async function pollCopy() {
     if (res.status === 401) return;
     if (!res.ok) throw new Error(await apiError(res));
     const { copia } = await res.json();
+    const wasBusy = copyBusy();
     paintCopyJob(copia);
+    if (wasBusy && !copyBusy() && currentView === 'copias') { sched.files = {}; loadSchedules(); }
     if (copia && copia.id === copyState.mine && copia.estado !== 'preparando') {
       copyState.mine = null;
       if (copia.estado === 'lista') downloadCopy(copia.id);
@@ -3291,9 +3716,11 @@ function downloadCopy(id) {
 function copyJobHtml(job) {
   const notes = job.avisos.map(a => `<p class="copy-note">${esc(a)}</p>`).join('');
   const id = esc(job.id);
+  const restore = job.tipo === 'restauracion';
   if (job.estado === 'preparando') {
-    return `<h3>Preparando la copia</h3><div class="copy-job-row"><div><b>${fmtBytes(job.leidos)} leídos</b><p class="dim">${esc(job.paso || 'Empezando')}</p></div>
-      <button class="btn-red section-action" onclick="discardCopy('${id}')">Cancelar</button></div>${notes}`;
+    const title = restore ? 'Restaurando la copia' : job.tipo === 'programada' ? 'Haciendo una copia programada' : 'Preparando la copia';
+    return `<h3>${title}</h3><div class="copy-job-row"><div><b>${fmtBytes(job.leidos)} leídos</b><p class="dim">${esc(job.paso || 'Empezando')}</p></div>
+      ${job.cancelable ? `<button class="btn-red section-action" onclick="discardCopy('${id}')">Cancelar</button>` : '<span class="dim section-action">Escribiendo datos: ya no se puede cancelar</span>'}</div>${notes}`;
   }
   if (job.estado === 'lista') {
     const until = new Date(job.caduca * 1000).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' });
@@ -3301,7 +3728,11 @@ function copyJobHtml(job) {
       <button class="btn-accent section-action" onclick="downloadCopy('${id}')">Descargar</button>
       <button class="btn-red" onclick="discardCopy('${id}')">Borrar del servidor</button></div>${notes}`;
   }
-  return `<h3>La copia no se ha completado</h3><div class="copy-job-row"><p class="copy-error">${esc(job.error)}</p>
+  if (job.estado === 'restaurada') {
+    return `<h3>Copia restaurada</h3><div class="copy-job-row"><b class="mono">${esc(job.nombre)}</b>
+      <button class="section-action" onclick="discardCopy('${id}')">Cerrar</button></div>${notes}`;
+  }
+  return `<h3>${restore ? 'La restauración no se ha completado' : 'La copia no se ha completado'}</h3><div class="copy-job-row"><p class="copy-error">${esc(job.error)}</p>
     <button class="section-action" onclick="discardCopy('${id}')">Cerrar</button></div>${notes}`;
 }
 
@@ -3806,12 +4237,12 @@ function closeModal(id) {
   if (id === 'log-modal') { if (logWs) { logWs.close(); logWs = null; } }
   if (id === 'term-modal') closeTerminal();
   if (id === 'faults-modal') faultsTarget = null;
-  if (id === 'proc-modal') currentProcId = null;
+  if (id === 'proc-modal') closeLive();
 }
 
 function closeAllModals() {
   ['setup-modal','login-modal','log-modal','faults-modal','stats-modal','inspect-modal','proc-modal',
-   'pull-modal','term-modal','create-modal','history-modal','chpass-modal','update-modal','settings-modal']
+   'pull-modal','term-modal','create-modal','history-modal','chpass-modal','update-modal','settings-modal','sched-modal','s3-modal','restore-modal']
     .forEach(id => q(id).classList.add('hidden'));
   if (statsWs) { statsWs.close(); statsWs = null; }
   if (statsChart) { statsChart.destroy(); statsChart = null; }
@@ -3819,7 +4250,7 @@ function closeAllModals() {
   if (termWs) { termWs.close(); termWs = null; }
   if (term) { term.dispose(); term = null; }
   if (termResizeObserver) { termResizeObserver.disconnect(); termResizeObserver = null; }
-  currentProcId = null;
+  closeLive();
 }
 
 // ── UI helpers ─────────────────────────────────────────────────────────────

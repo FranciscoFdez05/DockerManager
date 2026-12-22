@@ -24,9 +24,11 @@ class ContenedorFalso:
         self.attrs = {"State": {"Health": salud} if salud else {}}
         self._lineas = lineas
         self.tail = None
+        self.since = None
 
-    def logs(self, stream: bool, timestamps: bool, tail: int) -> bytes:
+    def logs(self, stream: bool, timestamps: bool, tail: int, since: int | None = None) -> bytes:
         self.tail = tail
+        self.since = since
         return "\n".join(self._lineas).encode()
 
 
@@ -76,6 +78,15 @@ def test_logs_se_queda_con_los_ultimos(monkeypatch):
     assert contenedor.tail == fallos.lineasRevisadas
 
 
+def test_logs_de_las_ultimas_horas(monkeypatch):
+    monkeypatch.setattr(fallos.time, "time", lambda: 1_000_000.9)
+    contenedor = ContenedorFalso([])
+    fallos.leerLogs(contenedor, 24)
+    assert contenedor.since == 1_000_000 - 86400
+    fallos.leerLogs(contenedor)
+    assert contenedor.since is None
+
+
 def test_logs_con_bytes_que_no_son_utf8():
     contenedor = SimpleNamespace(logs=lambda **_: MARCA.encode() + b"ERROR \xff\xfe\n")
     assert fallos.leerLogs(contenedor)["lineas"] == [MARCA + "ERROR \ufffd\ufffd"]
@@ -113,6 +124,15 @@ def test_endpoint(cliente, docker):  # noqa: F811
     datos = cliente.get("/api/containers/web/fallos").json()
     assert datos["logs"]["lineas"] == conMarca("ERROR y")
     assert datos["salud"] == {"estado": "unhealthy", "seguidos": 1, "comprobaciones": []}
+
+
+def test_endpoint_por_horas(cliente, docker):  # noqa: F811
+    contenedor = ContenedorFalso(conMarca("ERROR y"))
+    docker.containers = SimpleNamespace(get=lambda _: contenedor)
+    configurar(cliente)
+    assert cliente.get("/api/containers/web/fallos?horas=24").status_code == 200
+    assert contenedor.since is not None
+    assert cliente.get("/api/containers/web/fallos?horas=0").status_code == 422
 
 
 def test_endpoint_contenedor_inexistente(cliente, docker):  # noqa: F811

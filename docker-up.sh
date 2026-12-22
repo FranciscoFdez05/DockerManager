@@ -85,6 +85,7 @@ export DOCKERMANAGER_VERSION
 # Buzón del vigilante de actualizaciones. Se crea aquí, como tu usuario: si no
 # existe, Docker lo crea como root al montarlo y el vigilante no podría escribir.
 mkdir -p data/actualizacion
+preparar_carpetas
 
 # ── 3. Arranque ─────────────────────────────────────────────────────────────
 # Primero la imagen y después los puertos: lo elegido en Ajustes > HTTPS se lee

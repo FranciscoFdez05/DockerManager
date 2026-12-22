@@ -231,6 +231,7 @@ export DOCKERMANAGER_VERSION
 # Buzón del vigilante de actualizaciones. Se crea aquí, como tu usuario: si no
 # existe, Docker lo crea como root al montarlo y el vigilante no podría escribir.
 mkdir -p data/actualizacion
+preparar_carpetas
 
 # ── 4. Construir y levantar ───────────────────────────────────────────────────
 paso "Construyendo la imagen $DOCKERMANAGER_VERSION"

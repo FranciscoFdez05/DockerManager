@@ -1,4 +1,4 @@
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Request, Response
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, Query, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.gzip import GZipMiddleware
@@ -42,6 +42,15 @@ import estadoContenedor
 import copias
 import eventos
 import seguidorLogs
+import almacenCopias
+import consumo
+import copiasProgramadas
+import imagenesNuevas
+import limites
+import proyectosCompose
+import restauracion
+import totp
+import segno
 import logging
 import sqlite3
 import time
@@ -57,9 +66,11 @@ async def lifespan(app: FastAPI):
     _iniciarRegistro()
     _iniciarEventos()
     _iniciarCopias()
+    _iniciarVigilanciaContenedores()
     # En un hilo: espera a que Caddy escuche sin retrasar el arranque.
     _servicioTls.convergerEnSegundoPlano()
     yield
+    _detenerVigilanciaContenedores()
     _detenerCopias()
     # Antes que el registro: es donde escribe.
     _detenerEventos()
@@ -85,6 +96,9 @@ def load_config() -> dict | None:
 
 def save_config(cfg: dict):
     _credenciales.guardar(cfg)
+
+
+_segundoFactor = totp.SegundoFactor(load_config, save_config)
 
 
 def hash_password(password: str) -> str:
@@ -401,6 +415,18 @@ def auth_login(body: dict, response: Response, request: Request):
             _avisar("seguridad", avisos.textoBloqueo(ip, LOCKOUT_MIN), f"bloqueo:{ip}")
         raise HTTPException(401, "Credenciales incorrectas")
 
+    if _segundoFactor.activo():
+        codigo = body.get("codigo")
+        if not codigo:
+            # Contraseña correcta: aún no hay sesión, pero tampoco es un intento fallido.
+            return JSONResponse({"detail": "Escribe el código de tu aplicación de verificación",
+                                 "requiereCodigo": True}, status_code=401)
+        if not _segundoFactor.comprobar(codigo):
+            _record_fail(ip)
+            if _is_locked(ip):
+                _avisar("seguridad", avisos.textoBloqueo(ip, LOCKOUT_MIN), f"bloqueo:{ip}")
+            return JSONResponse({"detail": "Código incorrecto", "requiereCodigo": True}, status_code=401)
+
     _clear_attempts(ip)
     _avisar("seguridad", avisos.textoLogin(ip), f"login:{ip}")
     token = _new_token()  # Regenerar token en cada login (anti session-fixation)
@@ -438,6 +464,57 @@ def change_password(body: dict, request: Request, response: Response):
     _avisar("seguridad", avisos.textoCambioPassword(_client_ip(request)), "cambio-password")
     # Token nuevo: si alguien había robado la cookie anterior, deja de valer.
     _set_session_cookie(response, _new_token(), request)
+    return {"ok": True}
+
+
+# ── Verificación en dos pasos ─────────────────────────────────────────────────
+# Ver totp.py. Activarla y quitarla piden la contraseña: con una sesión abierta y
+# olvidada no basta para cambiar cómo se entra.
+@app.exception_handler(totp.ErrorSegundoFactor)
+def _errorSegundoFactor(request: Request, error: totp.ErrorSegundoFactor) -> JSONResponse:
+    return JSONResponse({"detail": str(error)}, status_code=400)
+
+
+def _exigirPassword(body: dict, request: Request) -> None:
+    ip = _client_ip(request)
+    if _is_locked(ip):
+        raise HTTPException(429, f"Demasiados intentos fallidos. Espera {LOCKOUT_MIN} minutos.")
+    if not verify_password(str(body.get("password") or ""), (load_config() or {}).get("password_hash", "")):
+        _record_fail(ip)
+        raise HTTPException(403, "Contraseña incorrecta")
+
+
+@app.post("/api/auth/2fa/iniciar")
+def two_factor_begin(body: dict, request: Request, response: Response) -> dict:
+    """Devuelve el QR y la clave para la aplicación de verificación. No activa nada todavía."""
+    _exigirPassword(body, request)
+    secreto = _segundoFactor.iniciarAlta()
+    uri = totp.uriAlta(secreto, (load_config() or {}).get("username", ""))
+    response.headers["Cache-Control"] = "no-store"
+    return {"secreto": secreto, "qr": segno.make(uri, error="m").svg_data_uri(scale=5, border=3, light="#fff")}
+
+
+@app.post("/api/auth/2fa/confirmar")
+def two_factor_confirm(body: dict, request: Request, response: Response) -> dict:
+    """Activa la verificación con el primer código. Los de recuperación solo se dan aquí."""
+    codigos = _segundoFactor.confirmarAlta(body.get("codigo"))
+    _avisar("seguridad", avisos.textoSegundoFactor(_client_ip(request), True), "2fa-activada")
+    # Sesión nueva: las que estuvieran abiertas sin segundo factor dejan de valer.
+    _set_session_cookie(response, _new_token(), request)
+    response.headers["Cache-Control"] = "no-store"
+    return {"ok": True, "codigosRecuperacion": codigos}
+
+
+@app.post("/api/auth/2fa/desactivar")
+def two_factor_disable(body: dict, request: Request) -> dict:
+    _exigirPassword(body, request)
+    if not _segundoFactor.activo():
+        raise HTTPException(409, "La verificación en dos pasos no está activada")
+    if not _segundoFactor.comprobar(body.get("codigo")):
+        _record_fail(_client_ip(request))
+        raise HTTPException(403, "Código incorrecto")
+    _segundoFactor.desactivar()
+    _avisar("seguridad", avisos.textoSegundoFactor(_client_ip(request), False), "2fa-desactivada")
     return {"ok": True}
 
 
@@ -559,9 +636,12 @@ def list_containers():
     infos = _all_container_infos(get_docker(), marcarFinalizados=True)
     # Marca solo los protegidos: la interfaz les quita detener, pausar y
     # eliminar. El resto de entradas no cambia.
+    conNueva = {ident[:12] for ident in _comprobadorImagenes.contenedoresConNueva()}
     for ci in infos:
         if _es_protegido(ci["name"]):
             ci["protegido"] = True
+        if ci["id"] in conNueva:
+            ci["imagen_nueva"] = True
     return infos
 
 
@@ -811,6 +891,42 @@ def inspect_container(container_id: str):
     }
 
 
+# ── Límites ───────────────────────────────────────────────────────────────────
+def _servidorDocker(client) -> limites.Servidor:
+    info = client.info()
+    return limites.Servidor(memoria=info.get("MemTotal") or 0, cpus=info.get("NCPU") or 1)
+
+
+@app.get("/api/containers/{container_id}/limites")
+def container_limits(container_id: str) -> dict:
+    """Memoria, CPU y política de reinicio en vigor (ver limites.py)."""
+    client = get_docker()
+    contenedor = get_container(client, container_id)
+    return {**limites.leer(contenedor.attrs, _servidorDocker(client)), "protegido": _es_protegido(contenedor.name),
+            "compose": PROJECT_LABEL in (contenedor.labels or {})}
+
+
+@app.put("/api/containers/{container_id}/limites")
+def container_limits_update(container_id: str, body: dict) -> dict:
+    """Cambia los límites en caliente, sin recrear ni reiniciar el contenedor."""
+    client = get_docker()
+    contenedor = get_container(client, container_id)
+    _exigir_no_protegido(contenedor, "limitarlo o quitarle el reinicio automático")
+    try:
+        enUso = None
+        if contenedor.status == "running" and "memoriaMb" in body:
+            enUso = consumo.memoriaUsada(contenedor.stats(stream=False).get("memory_stats") or {})
+        cuerpo = limites.cuerpoActualizacion(contenedor.attrs, body, _servidorDocker(client), enUso)
+        # Sin docker-py: su update_container no admite NanoCpus (ver limites.py).
+        respuesta = client.api._post_json(client.api._url("/containers/{0}/update", contenedor.id), data=cuerpo)
+        resultado = client.api._result(respuesta, json=True)
+    except limites.LimiteInvalido as e:
+        raise HTTPException(400, str(e))
+    except docker.errors.APIError as e:
+        raise HTTPException(409 if e.status_code == 409 else 500, e.explanation or str(e))
+    return {"ok": True, "avisos": resultado.get("Warnings") or []}
+
+
 @app.get("/api/containers/{container_id}/processes")
 def container_processes(container_id: str):
     client = get_docker()
@@ -852,11 +968,12 @@ def download_logs(container_id: str):
 
 
 @app.get("/api/containers/{container_id}/fallos")
-def container_fallos(container_id: str) -> dict:
+def container_fallos(container_id: str, horas: int | None = Query(None, ge=1, le=8760)) -> dict:
     """Comprobaciones de salud fallidas y errores de los logs de un contenedor.
 
     Args:
         container_id: Id o nombre del contenedor.
+        horas: Solo los errores de los logs de las últimas ``horas``; sin él, sin límite de tiempo.
 
     Returns:
         ``salud`` (ver ``fallos.leerSalud``) y ``logs`` (ver ``fallos.leerLogs``).
@@ -867,7 +984,7 @@ def container_fallos(container_id: str) -> dict:
     client = get_docker()
     contenedor = get_container(client, container_id)
     try:
-        return {"salud": fallos.leerSalud(contenedor.attrs), "logs": fallos.leerLogs(contenedor)}
+        return {"salud": fallos.leerSalud(contenedor.attrs), "logs": fallos.leerLogs(contenedor, horas)}
     except Exception as error:
         raise HTTPException(500, str(error))
 
@@ -943,7 +1060,7 @@ def _parse_stats(s: dict) -> dict:
     mem       = s.get("memory_stats") or {}
     mem_usage = mem_limit = mem_pct = None
     if "usage" in mem:
-        mem_usage = mem["usage"] - mem.get("stats", {}).get("cache", 0)
+        mem_usage = consumo.memoriaUsada(mem)
         mem_limit = mem.get("limit", 1)
         mem_pct   = round((mem_usage / mem_limit * 100) if mem_limit else 0, 2)
     net_rx, net_tx = 0, 0
@@ -1190,11 +1307,24 @@ def cleanup_run(body: dict):
 # Ver copias.py: se prepara un .tar.gz temporal con las carpetas elegidas y se
 # descarga en el equipo desde el que se usa el panel.
 intervaloCaducidadCopiasSegundos = 60
+intervaloProgramadasSegundos = 30
+_carpetaProgramadas = os.path.abspath(cfg_ini.copiasCarpeta or os.path.join(DATA_DIR, "copias-programadas"))
 _servicioCopias = copias.ServicioCopias(
     docker.from_env, os.path.join(DATA_DIR, copias.nombreCarpeta), cfg_ini.copiasCaducidadMinutos * 60,
     cfg_ini.copiasEspacioLibreMinimoMb * 1024**2, cfg_ini.contenedoresProtegidos,
     # Dentro de Docker, el hostname es el principio del id del contenedor.
     idPropio=socket.gethostname() if os.path.exists("/.dockerenv") else "",
+    carpetasExcluidas=(_carpetaProgramadas,),
+)
+_almacenCarpeta = almacenCopias.AlmacenCarpeta(_carpetaProgramadas, cfg_ini.copiasEspacioLibreMinimoMb * 1024**2)
+_carpetaProgramadasVisible = cfg_ini.copiasCarpetaServidor or _carpetaProgramadas
+_servicioProgramadas = copiasProgramadas.ServicioProgramadas(
+    _servicioCopias,
+    restauracion.Restaurador(_servicioCopias, docker.from_env,
+                             copiasProgramadas.guardarPrevia(_almacenCarpeta, _carpetaProgramadasVisible),
+                             cfg_ini.contenedoresProtegidos),
+    os.path.join(DATA_DIR, copiasProgramadas.nombreFichero), _almacenCarpeta,
+    lambda texto, clave: _avisar("copias", texto, clave),
 )
 _tareasCopias: list[tareas.TareaPeriodica] = []
 _codigosErrorCopias: dict[type[copias.ErrorCopia], int] = {
@@ -1208,7 +1338,10 @@ def _iniciarCopias() -> None:
     _servicioCopias.recuperar()
     _tareasCopias.append(tareas.TareaPeriodica("copias-caducidad", _servicioCopias.borrarCaducada,
                                                intervaloCaducidadCopiasSegundos))
-    _tareasCopias[-1].iniciar()
+    _tareasCopias.append(tareas.TareaPeriodica("copias-programadas", _servicioProgramadas.revisar,
+                                               intervaloProgramadasSegundos))
+    for tarea in _tareasCopias:
+        tarea.iniciar()
 
 
 def _detenerCopias() -> None:
@@ -1221,6 +1354,11 @@ def _detenerCopias() -> None:
 @app.exception_handler(copias.ErrorCopia)
 def _errorCopia(request: Request, error: copias.ErrorCopia) -> JSONResponse:
     return JSONResponse({"detail": str(error)}, status_code=_codigosErrorCopias.get(type(error), 500))
+
+
+@app.exception_handler(almacenCopias.ErrorAlmacen)
+def _errorAlmacen(request: Request, error: almacenCopias.ErrorAlmacen) -> JSONResponse:
+    return JSONResponse({"detail": str(error)}, status_code=502)
 
 
 @app.get("/api/copias")
@@ -1259,6 +1397,169 @@ def backup_discard(ident: str) -> dict:
     """Cancela la copia en preparación o borra la que está lista."""
     _servicioCopias.descartar(ident)
     return {"ok": True}
+
+
+# ── Copias programadas ────────────────────────────────────────────────────────
+# Ver copiasProgramadas.py (cuándo y qué), almacenCopias.py (dónde) y
+# restauracion.py. Comparten con las manuales el servicio y su único trabajo.
+@app.get("/api/copias/programadas")
+def scheduled_backups() -> dict:
+    return {**_servicioProgramadas.estado(), "carpeta": _carpetaProgramadasVisible,
+            "carpetaPropia": bool(cfg_ini.copiasCarpeta)}
+
+
+@app.post("/api/copias/programadas", status_code=201)
+def scheduled_backup_create(body: dict) -> dict:
+    return _servicioProgramadas.guardar(body)
+
+
+@app.put("/api/copias/programadas/{ident}")
+def scheduled_backup_update(ident: str, body: dict) -> dict:
+    return _servicioProgramadas.guardar(body, ident)
+
+
+@app.delete("/api/copias/programadas/{ident}")
+def scheduled_backup_delete(ident: str) -> dict:
+    """Borra la programación; las copias que ya hizo se conservan."""
+    _servicioProgramadas.borrar(ident)
+    return {"ok": True}
+
+
+@app.post("/api/copias/programadas/{ident}/ejecutar", status_code=202)
+def scheduled_backup_run(ident: str) -> dict:
+    _servicioProgramadas.ejecutar(ident)
+    return {"ok": True}
+
+
+@app.get("/api/copias/programadas/{ident}/ficheros")
+def scheduled_backup_files(ident: str) -> list[dict]:
+    return _servicioProgramadas.ficheros(ident)
+
+
+@app.get("/api/copias/programadas/{ident}/ficheros/{nombre}", response_class=FileResponse)
+def scheduled_backup_download(ident: str, nombre: str) -> FileResponse:
+    return FileResponse(_servicioProgramadas.rutaDescarga(ident, nombre), filename=nombre,
+                        media_type="application/gzip",
+                        headers={"Content-Encoding": "identity", "Cache-Control": "no-store"})
+
+
+@app.post("/api/copias/programadas/{ident}/restaurar", status_code=202)
+def scheduled_backup_restore(ident: str, body: dict) -> dict:
+    """Sustituye los datos de los contenedores por los de una copia (ver restauracion.py)."""
+    return {"copia": _servicioProgramadas.restaurar(ident, body.get("fichero"), body.get("contenedores"))}
+
+
+@app.put("/api/ajustes/copias-s3")
+def backup_s3_update(body: dict) -> dict:
+    """Prueba la conexión con S3 y, si funciona, la guarda."""
+    _servicioProgramadas.guardarS3(body)
+    return {"ok": True}
+
+
+@app.delete("/api/ajustes/copias-s3")
+def backup_s3_delete() -> dict:
+    _servicioProgramadas.borrarS3()
+    return {"ok": True}
+
+
+# ── Consumo e imágenes nuevas ─────────────────────────────────────────────────
+# Hilos que miran los contenedores cada cierto tiempo (consumo.py, imagenesNuevas.py).
+_repositorioConsumo = consumo.RepositorioConsumo(os.path.join(DATA_DIR, consumo.nombreFichero))
+_muestreadorConsumo = consumo.MuestreadorConsumo(lambda: dockerProveedor.obtener(), _repositorioConsumo,
+                                                 cfg_ini.consumoRetencionDias)
+_comprobadorImagenes = imagenesNuevas.ComprobadorImagenes(
+    lambda: dockerProveedor.obtener(), os.path.join(DATA_DIR, imagenesNuevas.nombreFichero), cfg_ini.imagenesHoras)
+_tareasContenedores: list[tareas.TareaPeriodica] = []
+intervaloImagenesSegundos = 300
+maxHorasConsumo = 24 * 366
+
+
+def _iniciarVigilanciaContenedores() -> None:
+    if cfg_ini.consumoActivo:
+        _tareasContenedores.append(tareas.TareaPeriodica("consumo", _muestreadorConsumo.muestrear,
+                                                         cfg_ini.consumoIntervalo))
+    if cfg_ini.imagenesComprobar:
+        _tareasContenedores.append(tareas.TareaPeriodica("imagenes-nuevas", _comprobadorImagenes.comprobarSiToca,
+                                                         intervaloImagenesSegundos))
+    for tarea in _tareasContenedores:
+        tarea.iniciar()
+
+
+def _detenerVigilanciaContenedores() -> None:
+    for tarea in _tareasContenedores:
+        tarea.detener()
+    _tareasContenedores.clear()
+    _repositorioConsumo.cerrar()
+
+
+@app.get("/api/containers/{container_id}/consumo")
+def container_usage_history(container_id: str, horas: int = Query(24, ge=1, le=maxHorasConsumo)) -> dict:
+    """Histórico de CPU y memoria de un contenedor (ver ``RepositorioConsumo.consultar``)."""
+    nombre = get_container(get_docker(), container_id).name
+    ahora = time.time()
+    try:
+        serie = _repositorioConsumo.consultar(nombre, ahora - horas * 3600, ahora)
+    except sqlite3.Error as e:
+        raise HTTPException(500, f"No se pudo leer el histórico de consumo: {e}")
+    return {"activo": cfg_ini.consumoActivo, "retencionDias": cfg_ini.consumoRetencionDias, **serie}
+
+
+@app.get("/api/imagenes-nuevas")
+def image_updates() -> dict:
+    """Último resultado de comparar las imágenes en uso con las publicadas."""
+    return {"automatica": cfg_ini.imagenesComprobar, "horas": cfg_ini.imagenesHoras, **_comprobadorImagenes.estado()}
+
+
+@app.post("/api/imagenes-nuevas", status_code=202)
+def image_updates_check() -> dict:
+    """Comprueba ahora, en segundo plano."""
+    _comprobadorImagenes.solicitar()
+    return {"ok": True}
+
+
+# ── Proyectos de Compose ──────────────────────────────────────────────────────
+_servicioProyectos = proyectosCompose.ServicioProyectos(
+    cfg_ini.proyectosDir, lambda: get_docker().api.containers(all=True),
+    lambda c: _noDetenibleDesdeTelegram(c["Id"], (c.get("Names") or [""])[0].lstrip("/")),
+    os.path.join(DATA_DIR, "proyectos-anteriores"), proyectosCompose.buscarCompose())
+_codigosErrorProyecto: dict[type[proyectosCompose.ErrorProyecto], int] = {
+    proyectosCompose.ProyectoInexistente: 404,
+    proyectosCompose.ConflictoProyecto: 409,
+}
+
+
+@app.exception_handler(proyectosCompose.ErrorProyecto)
+def _errorProyecto(request: Request, error: proyectosCompose.ErrorProyecto) -> JSONResponse:
+    return JSONResponse({"detail": str(error)}, status_code=_codigosErrorProyecto.get(type(error), 400))
+
+
+# La ruta del proyecto puede llevar barras: va en la consulta o en el cuerpo.
+@app.get("/api/proyectos")
+def compose_projects() -> dict:
+    return _servicioProyectos.listar()
+
+
+@app.post("/api/proyectos", status_code=201)
+def compose_project_create(body: dict) -> dict:
+    return {"id": _servicioProyectos.crear(body.get("nombre"), body.get("contenido"))}
+
+
+@app.get("/api/proyectos/ficheros")
+def compose_project_files(proyecto: str) -> dict:
+    return _servicioProyectos.leer(proyecto)
+
+
+@app.put("/api/proyectos/ficheros")
+def compose_project_save(body: dict) -> dict:
+    """Valida y guarda el fichero de Compose o el .env. No despliega nada."""
+    return _servicioProyectos.guardar(body.get("proyecto"), body.get("nombre"), body.get("contenido"),
+                                      body.get("huella"))
+
+
+@app.post("/api/proyectos/operacion", status_code=202)
+def compose_project_run(body: dict) -> dict:
+    """Despliega, actualiza, detiene o retira un proyecto en segundo plano."""
+    return _servicioProyectos.operar(body.get("proyecto"), body.get("accion"))
 
 
 # ── Actualización ─────────────────────────────────────────────────────────────
@@ -1352,11 +1653,15 @@ def _construirTelegram(anterior: telegrama.ServicioTelegram | None = None) -> No
         _vigilancia.comprobarPeriodicamente("recursos", avisos.VigilanteRecursos(
             servidor.lector.temperatura_cpu, _disco_pct, cfg_ini.servidorTempCritica, config.discoAvisoPct,
         ).comprobar)
+        _vigilancia.comprobarPeriodicamente("recursos", consumo.VigilanteConsumo(
+            _muestreadorConsumo.recientes, config.consumoMemoriaPct, config.consumoCpuPct, config.consumoMinutos,
+        ).comprobar)
     if _telegram.acepta("actualizaciones"):
         _vigilancia.comprobarPeriodicamente("actualizaciones", avisos.VigilanteActualizaciones(
             actualizacion.version_remota, actualizacion.estado,
             avisos.EstadoPersistente(os.path.join(DATA_DIR, "telegram.json")), __version__,
         ).comprobar)
+        _vigilancia.comprobarPeriodicamente("actualizaciones", _comprobadorImagenes.avisosPendientes)
     _vigilancia.iniciar()
 
 
@@ -1403,6 +1708,8 @@ def settings_summary():
     usuario = (load_config() or {}).get("username")
     config = _configTelegram()
     datos = ajustes.resumen(configTelegram.vistaConfig(cfg_ini, config), usuario, _telegram is not None)
+    datos["cuenta"].update(segundoFactor=_segundoFactor.activo(),
+                           codigosRecuperacion=_segundoFactor.recuperacionRestantes())
     datos["telegram"].update(configTelegram.detalles(config, bool(_almacenTelegram.leer())))
     return {"ok": True, "version": __version__, **datos}
 
@@ -1650,6 +1957,19 @@ def activity_processes():
 def activity_network():
     """Conexiones abiertas, IPs más activas y velocidad de red (ver trafico.py)."""
     return _leerActividad(_lectorTrafico.leer)
+
+
+@app.get("/api/containers/{container_id}/actividad")
+def container_activity(container_id: str) -> dict:
+    """Procesos, conexiones abiertas y velocidad de red de un solo contenedor."""
+    c = get_container(get_docker(), container_id)
+
+    def leer() -> dict:
+        propios = _lectorProcesos.leerContenedor(c.name, c.id)
+        return {**propios, "estado": c.status,
+                "red": _lectorTrafico.leerContenedor(c.name, enMarcha=bool(propios["procesos"]))}
+
+    return _leerActividad(leer)
 
 
 # ── WebSockets ────────────────────────────────────────────────────────────────

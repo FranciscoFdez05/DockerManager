@@ -3,6 +3,29 @@
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 `docker-update.sh` imprime la primera sección al actualizar.
 
+## [1.8.0] - 2026-12-22
+
+### Añadido
+- Ventana **En vivo** de cada contenedor, en el botón que antes abría **Procesos**. Se actualiza cada 1,5 segundos y se puede pausar. Enseña su CPU, RAM y tráfico, sus procesos, sus conexiones TCP abiertas y, en **Cambios**, qué procesos y conexiones aparecen y terminan mientras la miras. La lista de `docker top` sigue en la pestaña **Comandos**. Endpoint `GET /api/containers/{id}/actividad`.
+- **Versiones nuevas de las imágenes**: cada 12 horas se pregunta al registro si hay una imagen más reciente con la misma etiqueta. Los contenedores afectados se marcan y se avisa por Telegram. No descarga ni recrea nada.
+- **Copias programadas**: por días y hora, en una carpeta del servidor (`COPIAS_DIR` en el `.env`) o en S3, conservando las últimas N, con aviso si fallan (categoría `copias`; si ya habías guardado tus categorías desde la web, márcala en Ajustes › Avisos).
+- **Restaurar** una copia programada desde la web. Antes se guarda el estado actual.
+- **Verificación en dos pasos** al entrar, con códigos de recuperación, en Ajustes › Cuenta y seguridad. Rescate: `docker exec dockermanager python totp.py desactivar`.
+- **Histórico de CPU y RAM** de cada contenedor (24 horas, 7 y 30 días) en la ventana **Recursos**.
+- **Avisos de consumo**: contenedores que pasan de un umbral de RAM (90 % por defecto) o CPU durante varios minutos.
+- **Límites** de memoria y CPU y política de reinicio, editables desde **Inspect** sin recrear el contenedor.
+- Vista **Proyectos** para ver, editar y desplegar proyectos de Docker Compose. Se activa con `PROYECTOS_DIR` en el `.env`.
+
+### Cambiado
+- La RAM de cada contenedor descuenta la caché que el sistema puede liberar, igual que `docker stats`: verás cifras más bajas que antes.
+- La imagen incluye Docker Compose y buildx para la vista **Proyectos**, así que ocupa más.
+- **Ver fallos** muestra al abrirse solo los errores de los logs de las últimas 24 horas, para que los ya corregidos no estorben. Un selector permite ver **Todos**. `GET /api/containers/{id}/fallos` admite `?horas=N`.
+- **Fallos** en el bot de Telegram también muestra solo los errores de los logs de las últimas 24 horas, con un botón **Ver todos**.
+- **Registros** enseña al abrirse también los errores de las últimas 24 horas de cada contenedor (hasta 200), no solo sus últimas 200 líneas. Así se ven los errores de los que avisa Telegram, como los cortes de conexión del propio bot, aunque el contenedor haya escrito mucho después.
+
+### Corregido
+- Al cerrar la ventana **Recursos** saltaba un error interno y la conexión de estadísticas en vivo se quedaba abierta.
+
 ## [1.7.1] - 2026-12-16
 
 ### Cambiado

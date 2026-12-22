@@ -178,6 +178,27 @@ class LectorProcesos:
                 self._momento = ahora
             return self._ultimo
 
+    def leerContenedor(self, nombre: str, idCompleto: str) -> dict:
+        """Procesos de un solo contenedor.
+
+        Args:
+            nombre: Nombre del contenedor.
+            idCompleto: Su id: un contenedor recién creado aparece con el id
+                corto hasta que se recarga la caché de nombres.
+
+        Returns:
+            Diccionario con ``argumentos``, ``procesos`` y ``consumo`` (la suma,
+            como en ``grupos``; ``None`` si no tiene procesos).
+
+        Raises:
+            conexiones.ProcNoDisponible: Si no se ven los procesos del host.
+        """
+        datos = self.leer()
+        filas = [p for p in datos["procesos"] if p["contenedor"] in (nombre, idCompleto[:12])]
+        # Se unifica el nombre para que la suma salga en un único grupo.
+        filas = [{**p, "contenedor": nombre} for p in filas]
+        return {"argumentos": datos["argumentos"], "procesos": filas, "consumo": next(iter(agrupar(filas)), None)}
+
     def _leer(self) -> dict:
         self._lector.comprobar()
         procesos = list(self._procesos())

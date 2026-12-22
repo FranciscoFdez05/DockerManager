@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.7.1-blue" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.8.0-blue" alt="Version"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -32,11 +32,13 @@
 - Sort by name, CPU, or RAM within the groups, with CPU/RAM totals for each expanded group
 - Create containers via UI: image, name, command, restart policy, ports, environment variables, volumes, and network
 - Real-time log streaming with autoscroll, clear, and download as `.log`
-- **Ver fallos** button on unhealthy containers: failed healthchecks with their output, plus only the error lines (and tracebacks) from the last 5000 log lines
+- **Ver fallos** button on unhealthy containers: failed healthchecks with their output, plus only the error lines (and tracebacks) from the last 5000 log lines, limited to the last 24 hours unless you pick **Todos**
 - Interactive terminal (xterm.js) with automatic `bash`/`sh` detection and dynamic resize
 - Live stats modal: CPU%, RAM%, network I/O, and a 60-point rolling chart (Chart.js)
+- CPU and RAM history per container in the same modal (last 24 hours, 7 or 30 days), kept in SQLite as 5-minute averages and peaks
 - Inspect modal: network interfaces, mounts, environment, restart policy, resource limits
-- Process list (`docker top`) with refresh
+- Change the memory limit, CPU limit and restart policy of a container from the inspect modal, applied at once without recreating it. Redeploying with Compose brings back the values of its file
+- **En vivo** window per container, refreshed every 1.5 seconds: CPU, RAM and network speed, processes, open TCP connections, and a log of the processes and connections that appear and end while it is open. The full `docker top` command lines are in the **Comandos** tab. It samples, so anything that starts and ends between two readings may be missed, and containers with `network_mode: host` do not show their own connections. Needs `pid: host`, except for **Comandos**
 - Browser notifications when a container transitions out of `running`
 
 ### Images
@@ -45,6 +47,12 @@
 - Pull images by tag
 - Delete images
 - View layer history
+- Checks every 12 hours whether the registry has a newer image under the tags in use. It marks the containers and sends a Telegram alert, but never pulls or recreates anything by itself. Images pinned by digest, built locally or in registries that need a login show as not checked
+
+### Compose projects
+- **Proyectos** view: lists the Compose projects inside the folder you choose, edits their Compose file and `.env`, creates new ones, and deploys, updates, stops or removes them while showing the output
+- Every change is validated with `docker compose config` before it is written, and the previous version is kept in `proyectos-anteriores` in the data directory. Saving does not deploy
+- Off until you set `PROYECTOS_DIR`. See [Compose projects folder](#compose-projects-folder)
 
 ### Volumes & Networks
 - Overview cards: running containers, stacks, images, volumes, networks
@@ -61,6 +69,7 @@
 ### Security
 - Session cookie: `HttpOnly`, `SameSite=Strict`; the session expires server-side and survives container restarts (only its HMAC is stored in the data volume); logout and password changes invalidate it
 - Password hashing: bcrypt (cost 12)
+- Optional two-step verification (TOTP) with any authenticator app and 8 single-use recovery codes, enabled in **Settings → Account and security**. If you lose both, run `docker exec dockermanager python totp.py desactivar` on the server
 - Brute-force protection: 5 failed attempts → 15-minute IP lockout. `X-Forwarded-For` is ignored unless the connection comes from a proxy listed in `trusted_proxies` (IPs, CIDRs or host names; in Docker, the bundled Caddy)
 - Optional HTTPS on the LAN, managed from **Settings → HTTPS** without restarting anything: the bundled Caddy issues and renews the certificate with its internal CA. The HTTP port always stays plain as a fallback; over HTTPS the session cookie is `Secure`
 - Login runs bcrypt even for unknown usernames, so response time does not reveal valid users
@@ -94,8 +103,10 @@
 - Security alerts: successful login (with IP), IP lockout, password change and initial setup
 - New version published and update result (ok / failed with the script output)
 - Critical CPU temperature and disk almost full, with a recovery notice
+- Containers over a RAM or CPU threshold for several minutes in a row, with a recovery notice
+- New versions of the images in use, and failed scheduled backups
 - New errors in the logs of running containers: at most one alert per container every 30 minutes, with the rest summed up in the next one. Detection is heuristic, so expect some false positives
-- Button menu: type `Dockers` (or `/dockers`) to list your containers, grouped by Compose project as in the web UI, see their state, read their latest logs and failures, and start, stop or restart them. Stop and restart ask for confirmation, and container alerts carry the same buttons
+- Button menu: type `Dockers` (or `/dockers`) to list your containers, grouped by Compose project as in the web UI, see their state, read their latest logs and failures (log errors from the last 24 hours, or all of them with **Ver todos**), and start, stop or restart them. Stop and restart ask for confirmation, and container alerts carry the same buttons
 - DockerManager and its Caddy cannot be stopped from the bot, only restarted. Containers cannot be deleted from it
 - Text commands: `/estado`, `/contenedores`, `/ayuda`. Typing `/` suggests them all, only to authorized users
 - Only the user IDs in `TELEGRAM_IDS_PERMITIDOS` receive alerts, get answers or can press buttons, and only in a private chat. Messages from anyone else are dropped without reading their text or replying
@@ -176,6 +187,13 @@ Everything is set in `config.ini`. Environment variables (`DATA_DIR`, `PORT`, `H
 | `servidor` | `ruta_disco` | `/` | Path whose filesystem the Server view measures |
 | `copias` | `caducidad_minutos` | `60` | Minutes a finished backup stays on the server waiting to be downloaded |
 | `copias` | `espacio_libre_minimo_mb` | `1024` | Free disk space a backup must never eat into; it is cancelled if it would |
+| `copias` | `carpeta` | empty | Folder for scheduled backups in a native install; empty = inside `data_dir`. In Docker use `COPIAS_DIR` in `.env` |
+| `imagenes` | `comprobar` | `true` | Check whether the images in use have a newer version |
+| `imagenes` | `horas` | `12` | Hours between checks |
+| `consumo` | `historico` | `true` | Keep the CPU and RAM history of each container. Consumption alerts need it |
+| `consumo` | `intervalo_segundos` | `60` | Sampling interval |
+| `consumo` | `retencion_dias` | `30` | Days kept. `0` = never delete |
+| `proyectos` | `directorio` | empty | Compose projects folder in a native install. In Docker use `PROYECTOS_DIR` in `.env` |
 | `registro` | `auditoria` | `true` | Log every request to the panel (IP, route, container, status) |
 | `registro` | `conexiones` | `true` | Sample the TCP connections of each container and of the host. Needs `pid: host` in `docker-compose.yml` |
 | `registro` | `eventos` | `true` | Keep the container event history |
@@ -185,12 +203,26 @@ Everything is set in `config.ini`. Environment variables (`DATA_DIR`, `PORT`, `H
 | `registro` | `max_filas` | `200000` | Row cap per table; the oldest rows are deleted first so a request flood cannot fill the disk. `0` = no cap |
 | `actividad` | `mostrar_argumentos` | `false` | Show the full command line of each process. It may contain passwords or tokens |
 | `actividad` | `max_conexiones` | `1000` | Maximum open connections sent to the browser. Totals and rankings count them all |
-| `telegram` | `notificar` | all | Alert categories: `sistema`, `contenedores`, `seguridad`, `actualizaciones`, `recursos`, `logs` |
+| `telegram` | `notificar` | all | Alert categories: `sistema`, `contenedores`, `seguridad`, `actualizaciones`, `recursos`, `logs`, `copias` |
 | `telegram` | `timeout_segundos` | `10` | Timeout of each Telegram API request |
 | `telegram` | `intervalo_segundos` | `60` | How often resources, updates and container logs are checked |
 | `telegram` | `disco_aviso_pct` | `90` | Disk usage (%) that triggers an alert |
 | `telegram` | `reinicios_bucle` | `3` | Crashes of one container that count as a restart loop... |
 | `telegram` | `ventana_bucle_minutos` | `10` | ...within this many minutes |
+| `telegram` | `consumo_memoria_pct` | `90` | Container RAM (% of its limit, or of the server's RAM if it has none) that triggers an alert. `0` = off |
+| `telegram` | `consumo_cpu_pct` | `0` | Container CPU that triggers an alert; 100 is one full core. `0` = off |
+| `telegram` | `consumo_minutos` | `5` | Minutes in a row over the threshold before alerting |
+
+#### Compose projects folder
+
+Two folders of the server are chosen in `.env` and applied with `./docker-up.sh`. Both must be absolute paths your user can write to:
+
+| Variable | Description |
+|---|---|
+| `PROYECTOS_DIR` | Folder with your Compose projects, one subfolder each. Empty = the **Proyectos** view is off |
+| `COPIAS_DIR` | Where scheduled backups are stored, ideally another disk or a mounted NAS. Empty = the data volume |
+
+Whoever gets into the panel can read and change those Compose files and their `.env`, passwords included: turn on two-step verification.
 
 #### Telegram
 
@@ -201,7 +233,7 @@ Telegram is configured from **Settings → Alerts** in the web UI and applied wi
 3. Open a private chat with your bot and press **Start**. Telegram does not let a bot write to you first.
 4. Use **Send test** to check that messages arrive.
 
-The categories and thresholds can be changed from the same screen. Values saved from the web are stored in `telegram-config.json` in the data directory, with `0600` permissions, and take priority over `[telegram]` in `config.ini`. **Delete saved configuration** removes that file.
+The categories and thresholds can be changed from the same screen. If you had already saved your categories from the web, tick `copias` there to be told about failed scheduled backups. Values saved from the web are stored in `telegram-config.json` in the data directory, with `0600` permissions, and take priority over `[telegram]` in `config.ini`. **Delete saved configuration** removes that file.
 
 Anyone who gets into an authorized Telegram account can stop your containers: turn on two-step verification there. Logs sent by the bot go through Telegram's servers without end-to-end encryption and may contain secrets. Each action is written to DockerManager's log with the user ID.
 
@@ -247,7 +279,7 @@ Caddy runs as root inside its container, like in the other two projects. The off
 ./docker-update.sh
 ```
 
-**From the web UI** — click the version badge in the header (`v1.7.1`) to open the update
+**From the web UI** — click the version badge in the header (`v1.8.0`) to open the update
 dropdown: installed vs. latest published version (read from `version.py` on the GitHub
 branch), **Check versions** and **Update now**. A dot appears on the badge when a new version
 is out. Both buttons open the update window, with both versions and the release notes of
@@ -289,14 +321,15 @@ Open `http://<host-ip>:<port>` from any device on the same network (default port
 
 The side menu picks which view fills the main area. Each view has its own URL (`#/contenedores`, `#/servidor`, `#/actividad`...), so reload, back, bookmarks and opening two views in separate tabs all work. On narrow screens the menu folds behind the header button.
 
-- **Containers** — overview cards and the main table. Buttons per row for start/stop/restart/pause, logs, stats, inspect, processes and terminal.
+- **Containers** — overview cards and the main table. Buttons per row for start/stop/restart/pause, logs, stats, inspect, live activity and terminal.
 - **Images / Volumes / Networks** — one view each to list and delete; images can also be pulled.
+- **Proyectos** — edit and deploy your Compose projects.
 - **System** — host and Docker daemon info.
 - **Server** — host status: CPU, memory, disk, temperatures and history chart. Running in the container, CPU, load, memory, disk I/O and temperatures are the host's (`/proc` and `/sys` are not isolated per container). Host network traffic and processes are not shown: in bridge mode the container only sees its own. Temperatures need a hardware sensor exposed in `/sys/class/hwmon`; virtual machines usually have none.
 - **Activity / Connections** — what is happening on the server right now, and the history of who connects to what.
 - **Eventos** — history of container starts, stops, crashes (with exit code), out-of-memory kills and health changes. Works without Telegram, and catches up on what happened while the app was down as long as Docker still remembers it.
-- **Registros** — live logs of up to 20 containers, or a whole group, merged by time, with search, errors only, pause and download. Errors are detected with the same heuristics as **Ver fallos**.
-- **Copias** — pick the folders worth keeping from each container (volumes, mounted host folders, or any other path you type) and download them to the machine you are browsing from. See [Folder backups](#folder-backups).
+- **Registros** — live logs of up to 20 containers, or a whole group, merged by time, with search, errors only, pause and download. On opening it also brings back each container's errors from the last 24 hours. Errors are detected with the same heuristics as **Ver fallos**.
+- **Copias** — pick the folders worth keeping from each container (volumes, mounted host folders, or any other path you type) and download them to the machine you are browsing from, or schedule them, and restore scheduled ones. See [Folder backups](#folder-backups).
 - **Cleanup** — previews old unused images/volumes before deleting them, and holds the prune button. The default age is `[limpieza] dias_por_defecto` in `config.ini`.
 - **Settings** — at the bottom of the side menu. Read-only view of the configuration in force (`config.ini` and `.env`), grouped into *Account and security*, *HTTPS*, *Alerts*, *Updates* and *Server and cleanup*, plus the related actions: change password, Telegram test message, check/run update and open the Cleanup view. Values are still changed in `config.ini` / `.env` and applied on restart. The Telegram token is never sent to the browser, not even masked.
 
@@ -321,6 +354,14 @@ DockerManager/
 ├── eventos.py           # Container event history (starts, crashes, health)
 ├── seguidorLogs.py      # Live logs of several containers at once
 ├── copias.py            # Temporary .tar.gz with container folders, for download
+├── copiasProgramadas.py # Scheduled backups: when, where and how many are kept
+├── almacenCopias.py     # Where they are stored: folder or S3
+├── restauracion.py      # Puts a backup back into its containers
+├── consumo.py           # CPU and RAM history per container, consumption alerts
+├── imagenesNuevas.py    # Checks the registry for newer images
+├── limites.py           # Container limits and restart policy
+├── proyectosCompose.py  # Compose projects: read, edit, deploy
+├── totp.py              # Two-step verification
 ├── limpieza.py          # Selective cleanup of old unused images and volumes
 ├── telegrama.py         # Telegram Bot API client, allow-list, alert queue
 ├── avisos.py            # What gets notified and when; text bot commands
@@ -349,6 +390,8 @@ DockerManager/
     ├── style.css
     ├── app.js
     ├── mapa.js          # Connection map (SVG graph)
+    ├── programadas.js   # Scheduled backups and restore
+    ├── proyectos.js     # Compose projects
     ├── favicon.svg
     └── manifest.json
 ```
@@ -361,7 +404,10 @@ DockerManager/
 |---|---|---|
 | `GET` | `/api/auth/status` | Auth status (`setup_needed`, `authenticated`) |
 | `POST` | `/api/auth/setup` | Initial account creation |
-| `POST` | `/api/auth/login` | Login (rate-limited: 5 attempts / 15 min) |
+| `POST` | `/api/auth/login` | Login (rate-limited: 5 attempts / 15 min). With two-step verification on, add `codigo`; without it the answer is 401 with `requiereCodigo: true` |
+| `POST` | `/api/auth/2fa/iniciar` | Start enabling it: `{"password"}` → secret and QR |
+| `POST` | `/api/auth/2fa/confirmar` | Enable it: `{"codigo"}` → recovery codes |
+| `POST` | `/api/auth/2fa/desactivar` | Disable it: `{"password", "codigo"}` |
 | `POST` | `/api/auth/logout` | Logout |
 | `POST` | `/api/auth/change-password` | Change password |
 
@@ -379,9 +425,13 @@ DockerManager/
 | `DELETE` | `/api/containers/{id}` | Remove |
 | `GET` | `/api/containers/{id}/inspect` | Full inspect |
 | `GET` | `/api/containers/{id}/processes` | Process list (top) |
+| `GET` | `/api/containers/{id}/actividad` | Processes, open connections and network speed of one container. `activo: false` and `motivo` when the app cannot see the host processes |
 | `GET` | `/api/containers/{id}/stats_once` | Snapshot stats, uptime and restart count (CPU and memory are `null` when there is no reading) |
 | `GET` | `/api/containers/{id}/logs/download` | Download logs |
-| `GET` | `/api/containers/{id}/fallos` | Failed healthchecks and log errors only |
+| `GET` | `/api/containers/{id}/consumo` | CPU and RAM history (`?horas=N`) |
+| `GET` | `/api/containers/{id}/limites` | Limits and restart policy in force |
+| `PUT` | `/api/containers/{id}/limites` | Change them: any of `memoriaMb`, `cpus`, `politica`, `reintentos`; `null` removes a limit |
+| `GET` | `/api/containers/{id}/fallos` | Failed healthchecks and log errors only; `?horas=24` limits the log errors to the last 24 hours |
 | `POST` | `/api/containers/{id}/networks/connect` | Connect to network |
 | `POST` | `/api/containers/{id}/networks/disconnect` | Disconnect from network |
 
@@ -393,6 +443,18 @@ DockerManager/
 | `DELETE` | `/api/images/{id}` | Remove |
 | `POST` | `/api/images/pull` | Pull by tag |
 | `GET` | `/api/images/{id}/history` | Layer history |
+| `GET` | `/api/imagenes-nuevas` | Images in use with a newer version |
+| `POST` | `/api/imagenes-nuevas` | Check now |
+
+#### Compose projects
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/proyectos` | Projects, and the last operation with its output |
+| `POST` | `/api/proyectos` | Create: `{"nombre", "contenido"}` |
+| `GET` | `/api/proyectos/ficheros` | Compose file and `.env` of a project (`?proyecto=`) |
+| `PUT` | `/api/proyectos/ficheros` | Save one: `{"proyecto", "nombre", "contenido", "huella"}`. 409 if it changed meanwhile |
+| `POST` | `/api/proyectos/operacion` | `{"proyecto", "accion": "desplegar"}`, or `actualizar`, `detener`, `retirar` |
 
 #### Volumes, Networks & System
 
@@ -411,6 +473,12 @@ DockerManager/
 | `POST` | `/api/copias` | Prepare one: `{"seleccion": [{"contenedor": "web", "rutas": ["/data"]}], "pausar": true, "configuracion": false}` |
 | `GET` | `/api/copias/{id}/descarga` | Download the `.tar.gz` |
 | `DELETE` | `/api/copias/{id}` | Cancel it or delete it from the server |
+| `GET`, `POST` | `/api/copias/programadas` | List or create scheduled backups |
+| `PUT`, `DELETE` | `/api/copias/programadas/{id}` | Change or delete one (stored files are kept) |
+| `POST` | `/api/copias/programadas/{id}/ejecutar` | Run it now |
+| `GET` | `/api/copias/programadas/{id}/ficheros` | Stored files; add `/{name}` to download one kept in the folder |
+| `POST` | `/api/copias/programadas/{id}/restaurar` | Restore: `{"fichero", "contenedores": ["web"]}` |
+| `PUT`, `DELETE` | `/api/ajustes/copias-s3` | Save (after testing it) or forget the S3 connection |
 | `GET` | `/api/limpieza` | Preview old unused images/volumes (`?dias=N`, default from `config.ini`) |
 | `POST` | `/api/limpieza` | Delete them: `{"dias": 30, "tipos": ["imagenes", "volumenes"]}` |
 | `GET` | `/api/actualizacion` | Installed / published version and update status (`?refrescar=1` skips the cache) |
@@ -462,7 +530,7 @@ The **Copias** view builds a temporary `.tar.gz` on the server and the browser d
 - Each container is paused while it is read, so a database in use is not copied half-written. The panel itself and protected containers are copied while running.
 - The file is not encrypted and may contain passwords. Use the HTTPS port to download it, and keep it somewhere safe.
 - The server copy is deleted after an hour. Preparing a new backup replaces the previous one.
-- There is no restore button. To put `/data` back into `web`, run this from the folder that holds the file. It overwrites files with the same name and does not delete newer ones:
+- Files downloaded this way are restored by hand. To put `/data` back into `web`, run this from the folder that holds the file. It overwrites files with the same name and does not delete newer ones:
 
 ```bash
 docker stop web
@@ -470,6 +538,14 @@ docker run --rm --volumes-from web -v "$PWD":/copia:ro debian:12-slim \
   tar -xzpf /copia/copia-web-20261216-105731.tar.gz --numeric-owner -C / --strip-components=1 web/data
 docker start web
 ```
+
+#### Scheduled backups
+
+Tick the folders and press **Programar** to repeat a backup on the days and time you choose. It is stored in `COPIAS_DIR` or in an S3-compatible bucket (AWS, Backblaze B2, Cloudflare R2, MinIO...), keeping the last N. If the server was off at that time, it runs on startup. Failures are sent through Telegram (category `copias`).
+
+**Restaurar** checks the file, stops the containers, saves how they are now in `antes-de-restaurar` (the last 3 are kept), replaces the content of the folders with the backup's and starts the containers again. If writing fails halfway, they are left stopped so they do not run on half-restored data.
+
+Backups are not encrypted, neither in the folder nor in S3. Test a restore before you need one.
 
 ## 🤝 Contributions 🤝
 ---

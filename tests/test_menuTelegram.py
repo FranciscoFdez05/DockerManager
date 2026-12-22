@@ -28,6 +28,7 @@ class ContenedorFalso:
         self.id, self.name, self.status = idContenedor, name, status
         self._logs, self._error = logs, error
         self.llamadas = []
+        self.opcionesLogs = {}
         self.attrs = {"State": {"StartedAt": "2026-01-01T00:00:00Z", "ExitCode": 3, "Health": salud},
                       "Config": {"Image": "nginx:1"}, "RestartCount": 2}
 
@@ -53,6 +54,7 @@ class ContenedorFalso:
         pass
 
     def logs(self, **kwargs):
+        self.opcionesLogs = kwargs
         return self._logs
 
 
@@ -214,6 +216,23 @@ def test_fallos_muestra_salud_y_logs():
     texto = crearMenu(ContenedorFalso(salud=salud, logs=logs)).atender(f"fallos:{WEB}").texto
     assert "puerto &lt;cerrado&gt;" in texto
     assert "sin base de datos" in texto and "INFO" not in texto
+
+
+def test_fallos_de_las_ultimas_24_horas_o_todos(monkeypatch):
+    monkeypatch.setattr(menuTelegram.fallos.time, "time", lambda: AHORA)
+    contenedor = ContenedorFalso()
+    menu = crearMenu(contenedor)
+
+    recientes = menu.atender(f"fallos:{WEB}")
+    assert contenedor.opcionesLogs["since"] == AHORA - 24 * 3600
+    assert "últimas 24 horas" in recientes.texto
+    assert datosDe(recientes) == [f"fallosTodos:{WEB}", f"fallos:{WEB}", f"ficha:{WEB}"]
+
+    todos = menu.atender(f"fallosTodos:{WEB}")
+    assert "since" not in contenedor.opcionesLogs
+    assert "24 horas" not in todos.texto
+    # «Actualizar» no cambia de periodo.
+    assert datosDe(todos) == [f"fallos:{WEB}", f"fallosTodos:{WEB}", f"ficha:{WEB}"]
 
 
 # ── Acciones ──────────────────────────────────────────────────────────────────

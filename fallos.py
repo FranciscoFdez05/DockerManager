@@ -11,6 +11,7 @@ ninguno se buscan palabras de error.
 
 import json
 import re
+import time
 from collections import deque
 from typing import Any, Iterable, Iterator, Mapping
 
@@ -131,11 +132,12 @@ def filtrarFallos(lineas: Iterable[str]) -> Iterator[str]:
     return (linea for linea, fallo in marcarFallos(lineas) if fallo)
 
 
-def leerLogs(contenedor: Any) -> dict:
+def leerLogs(contenedor: Any, horas: int | None = None) -> dict:
     """Busca los fallos en el final de los logs de un contenedor.
 
     Args:
         contenedor: Contenedor de docker-py.
+        horas: Solo mira los logs de las últimas ``horas``; ``None``, sin límite de tiempo.
 
     Returns:
         ``lineas`` con los últimos fallos, del más antiguo al más reciente;
@@ -145,7 +147,9 @@ def leerLogs(contenedor: Any) -> dict:
     Raises:
         docker.errors.APIError: Si Docker no puede leer los logs.
     """
-    texto = contenedor.logs(stream=False, timestamps=True, tail=lineasRevisadas).decode("utf-8", errors="replace")
+    desde = {"since": int(time.time()) - horas * 3600} if horas else {}
+    crudo = contenedor.logs(stream=False, timestamps=True, tail=lineasRevisadas, **desde)
+    texto = crudo.decode("utf-8", errors="replace")
     ultimas: deque[str] = deque(maxlen=maxLineasFallo)
     total = 0
     for linea in filtrarFallos(texto.split("\n")):

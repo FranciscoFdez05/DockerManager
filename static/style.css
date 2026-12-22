@@ -383,7 +383,7 @@ th.col-actions, td.col-actions { width: 110px; white-space: nowrap; }
  * Acciones de contenedor: rejilla de ranuras fijas para que cada botón caiga
  * siempre en la misma columna, independientemente del estado del contenedor.
  * Ranuras: 1 start/stop · 2 restart · 3 pause · (4 sep) · 5 logs · 6 stats
- *          7 inspect · 8 procesos · 9 terminal · (10 sep) · 11 remove
+ *          7 inspect · 8 en vivo · 9 terminal · (10 sep) · 11 remove
  */
 .actions-grid {
   display: grid;
@@ -564,7 +564,7 @@ th.col-actions, td.col-actions { width: 110px; white-space: nowrap; }
 /* ── Processes body ───────────────────────── */
 .proc-body { flex: 1; overflow-y: auto; padding: 16px; }
 .proc-body table { min-width: 100%; }
-.proc-body td, .proc-body th { font-family: var(--font-mono); font-size: 12px; }
+#live-top td, #live-top th, #history-body td, #history-body th { font-family: var(--font-mono); font-size: 12px; }
 
 /* ── Terminal ─────────────────────────────── */
 .terminal-container {
@@ -868,7 +868,7 @@ th.col-actions, td.col-actions { width: 110px; white-space: nowrap; }
 /* ── Ajustes ──────────────────────────────── */
 /* Pantalla completa con barra lateral de secciones y tarjetas. Los modales que
    se abren desde aquí (contraseña, actualización) van por encima. */
-#chpass-modal, #update-modal { z-index: 600; }
+#chpass-modal, #update-modal, #twofa-modal { z-index: 600; }
 /* .modal.st-overlay: gana al padding de .modal en el bloque responsive del final. */
 .modal.st-overlay { align-items: stretch; justify-content: stretch; background: var(--bg); backdrop-filter: none; padding: 0; }
 .st-shell { display: flex; width: 100%; height: 100%; min-width: 0; }
@@ -1134,6 +1134,20 @@ td.act-num { font-family: var(--font-mono); }
 .act-scope-internet { border-color: rgba(210,153,34,.6); }
 .act-scope-lan { border-color: rgba(63,185,80,.5); }
 
+/* ── En vivo (un contenedor) ──────────────── */
+.live-tabs { margin-top: 14px; }
+.live-note { margin-bottom: 10px; }
+.live-new { background: rgba(63,185,80,.14); }
+.live-events { list-style: none; font-size: 13px; }
+.live-events li {
+  display: grid; grid-template-columns: 70px 190px minmax(0, 1fr); gap: 12px; align-items: baseline;
+  padding: 6px 10px; border-left: 3px solid var(--border); border-bottom: 1px solid var(--border);
+}
+.live-events li > :last-child { overflow-wrap: anywhere; }
+.live-events li.live-new { background: none; border-left-color: var(--green); }
+.live-events li.live-end { border-left-color: var(--red); }
+@media (max-width: 700px) { .live-events li { grid-template-columns: 70px minmax(0, 1fr); } .live-events li > :last-child { grid-column: 2; } }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: .01ms !important;
@@ -1142,3 +1156,35 @@ td.act-num { font-family: var(--font-mono); }
     scroll-behavior: auto !important;
   }
 }
+
+/* ── Copias programadas, proyectos de Compose y verificación en dos pasos ── */
+.sched-line { font-size: 12px; overflow-wrap: anywhere; }
+.sched-ok { color: var(--green); }
+.sched-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: auto; padding-top: 4px; font-size: 12px; }
+.sched-files { display: flex; flex-direction: column; border-top: 1px solid var(--border); padding-top: 6px; }
+.sched-file { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 4px 0; font-size: 12px; }
+.sched-file > :last-child { margin-left: auto; }
+.sched-before { margin-top: 14px; max-width: 520px; }
+.sched-days { display: flex; flex-wrap: wrap; gap: 8px; }
+.sched-days label { gap: 3px; }
+.sched-check { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; overflow-wrap: anywhere; }
+.btn-link { color: var(--accent); font-size: 12px; }
+.modal-hint code, .sched-file .mono, .copy-note, .copy-job-row .mono { overflow-wrap: anywhere; }
+.modal-hint, .sched-file .mono { min-width: 0; }
+@media (max-width: 700px) { #view-imagenes .section-header, #view-proyectos .section-header { flex-wrap: wrap; } }
+.copy-head h3 { margin-bottom: 0; }
+.image-updates { min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.image-updates.has-new, .img-new { color: var(--amber); }
+.proj-log { max-height: 280px; overflow: auto; padding: 10px; border-radius: 6px; background: var(--bg-deep); font: 12px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.proj-external { margin-top: 16px; }
+.pe-body { flex: 1; display: flex; flex-direction: column; gap: 10px; padding: 14px 18px; }
+.pe-text {
+  flex: 1; min-height: 200px; resize: none; padding: 12px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--bg-deep); color: var(--text); font: 13px/1.5 var(--font-mono); tab-size: 2;
+}
+.pe-text:focus { outline: none; border-color: var(--accent); box-shadow: var(--focus-ring); }
+.pe-error { max-height: 120px; overflow: auto; color: var(--red); font: 12px/1.5 var(--font-mono); white-space: pre-wrap; }
+.limits-form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 8px; font-size: 12px; }
+.limits-form .form-input { width: 100%; margin-top: 4px; }
+.tf-qr { width: 220px; height: 220px; align-self: center; border-radius: 6px; }
+.tf-secret, .tf-codes { padding: 10px; border-radius: 6px; background: var(--bg-deep); font: 13px/1.7 var(--font-mono); text-align: center; user-select: all; overflow-wrap: anywhere; }

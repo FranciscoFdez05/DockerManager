@@ -4,6 +4,10 @@ Cada contenedor se sigue en un hilo y todos escriben en un búfer común, que el
 WebSocket vacía varias veces por segundo. El búfer tiene tope: si un contenedor
 escribe más rápido de lo que se puede enviar, se pierden las líneas más antiguas
 y se dice cuántas, en vez de agotar la memoria.
+
+Antes de seguir cada log se rescatan sus errores recientes: en un contenedor que
+escribe mucho (el propio DockerManager anota cada petición) las últimas líneas
+cubren pocos minutos y un error de hace una hora no se vería.
 """
 
 import logging
@@ -21,6 +25,10 @@ logger = logging.getLogger(__name__)
 
 maxContenedores = 20
 lineasIniciales = 200
+# Errores anteriores a esas líneas que se enseñan al conectar.
+horasErroresPrevios = 24
+lineasRevisadasPrevias = 50_000
+maxErroresPrevios = 200
 maxLineasPendientes = 5_000
 # Una línea sin fin (un binario volcado a la salida) no debe acumularse entera.
 maxCaracteresLinea = 8_000
@@ -135,9 +143,11 @@ class SeguidorLogs:
         try:
             cliente = self._crearCliente()
             contenedor = cliente.containers.get(referencia)
+            previos = self._anotarErroresPrevios(contenedor)
             opciones: dict[str, Any] = {"tail": lineasIniciales}
             while not self._parada.is_set():
-                self._leer(contenedor, opciones)
+                self._leer(contenedor, opciones, previos)
+                previos = frozenset()
                 # El flujo acaba al pararse el contenedor: se sigue si vuelve a arrancar.
                 opciones = {"since": float(self._reloj())}
                 if not self._esperarArranque(contenedor):
@@ -151,17 +161,33 @@ class SeguidorLogs:
             if cliente is not None:
                 cliente.close()
 
-    def _leer(self, contenedor: Any, opciones: dict[str, Any]) -> None:
-        flujo = contenedor.logs(stream=True, follow=True, timestamps=True, **opciones)
+    def _anotarErroresPrevios(self, contenedor: Any) -> frozenset[str]:
+        """Anota los errores recientes del contenedor y los devuelve, para no repetirlos."""
+        desde = int(self._reloj()) - horasErroresPrevios * 3600
+        lineas = self._abrir(contenedor, follow=False, since=desde, tail=lineasRevisadasPrevias)
+        previos = deque((linea for linea, fallo in lineas if fallo), maxlen=maxErroresPrevios)
+        for linea in previos:
+            self._anotar(contenedor.name, linea, True)
+        return frozenset(previos)
+
+    def _leer(self, contenedor: Any, opciones: dict[str, Any], previos: frozenset[str]) -> None:
+        for linea, fallo in self._abrir(contenedor, follow=True, **opciones):
+            # La marca de tiempo de Docker, en nanosegundos, distingue dos errores iguales.
+            if linea not in previos:
+                self._anotar(contenedor.name, linea, fallo)
+
+    def _abrir(self, contenedor: Any, **opciones: Any) -> Iterator[tuple[str, bool]]:
+        """Líneas del log con su marca de fallo, hasta que acabe o se pida parar."""
+        flujo = contenedor.logs(stream=True, timestamps=True, **opciones)
         with self._cerrojo:
             self._flujos[contenedor.id] = flujo
         if self._parada.is_set():  # se paró mientras se abría: detener() no lo vio
             cerrarFlujo(flujo)
             return
-        for linea, fallo in fallos.marcarFallos(separarLineas(flujo)):
+        for marcada in fallos.marcarFallos(separarLineas(flujo)):
             if self._parada.is_set():
                 return
-            self._anotar(contenedor.name, linea, fallo)
+            yield marcada
 
     def _esperarArranque(self, contenedor: Any) -> bool:
         while not self._parada.wait(self._esperaReconexion):

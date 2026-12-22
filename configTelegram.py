@@ -34,6 +34,9 @@ rangosNumericos: dict[str, tuple[int, int]] = {
     "discoAvisoPct": (50, 99),
     "reiniciosBucle": (2, 20),
     "ventanaBucleMinutos": (1, 1440),
+    "consumoMemoriaPct": (0, 100),
+    "consumoCpuPct": (0, 12800),
+    "consumoMinutos": (1, 60),
 }
 camposEditables = frozenset({"token", "ids", "categorias", *rangosNumericos})
 
@@ -56,6 +59,9 @@ class ConfigTelegram:
     discoAvisoPct: int
     reiniciosBucle: int
     ventanaBucleMinutos: int
+    consumoMemoriaPct: int
+    consumoCpuPct: int
+    consumoMinutos: int
     origenToken: str
     origenIds: str
     bot: str | None
@@ -143,6 +149,9 @@ def efectiva(cfg: Any, guardado: dict[str, Any]) -> ConfigTelegram:
         discoAvisoPct=_numero(guardado, "discoAvisoPct", cfg.telegramDiscoAviso),
         reiniciosBucle=_numero(guardado, "reiniciosBucle", cfg.telegramReiniciosBucle),
         ventanaBucleMinutos=_numero(guardado, "ventanaBucleMinutos", cfg.telegramVentanaBucleMinutos),
+        consumoMemoriaPct=_numero(guardado, "consumoMemoriaPct", cfg.telegramConsumoMemoria),
+        consumoCpuPct=_numero(guardado, "consumoCpuPct", cfg.telegramConsumoCpu),
+        consumoMinutos=_numero(guardado, "consumoMinutos", cfg.telegramConsumoMinutos),
         origenToken=origenToken,
         origenIds=origenIds,
         bot=bot,
@@ -247,6 +256,9 @@ def vistaConfig(cfg: Any, config: ConfigTelegram) -> SimpleNamespace:
         telegramDiscoAviso=config.discoAvisoPct,
         telegramReiniciosBucle=config.reiniciosBucle,
         telegramVentanaBucleMinutos=config.ventanaBucleMinutos,
+        telegramConsumoMemoria=config.consumoMemoriaPct,
+        telegramConsumoCpu=config.consumoCpuPct,
+        telegramConsumoMinutos=config.consumoMinutos,
     )
     return SimpleNamespace(**valores)
 

@@ -252,7 +252,8 @@ class LectorProc:
         return resultado
 
 
-def _nombre(crudo: dict) -> str:
+def nombreContenedor(crudo: dict) -> str:
+    """Nombre de una entrada de ``GET /containers/json`` (el id corto si no tiene)."""
     nombres = crudo.get("Names") or []
     return nombres[0].lstrip("/") if nombres else crudo.get("Id", "")[:12]
 
@@ -279,7 +280,7 @@ def etiquetasIp(crudos: Iterable[dict]) -> dict[str, str]:
         for red in redes:
             for clave in ("IPAddress", "GlobalIPv6Address"):
                 if red.get(clave):
-                    etiquetas[red[clave]] = _nombre(crudo)
+                    etiquetas[red[clave]] = nombreContenedor(crudo)
     return etiquetas
 
 
@@ -313,7 +314,7 @@ class NombresContenedores:
 
     def actualizar(self, crudos: Iterable[dict]) -> None:
         """Sustituye la caché por estos contenedores."""
-        porId = {c["Id"]: _nombre(c) for c in crudos if c.get("Id")}
+        porId = {c["Id"]: nombreContenedor(c) for c in crudos if c.get("Id")}
         with self._cerrojo:
             self._porId = porId
             self._nombres = set(porId.values())
@@ -378,10 +379,10 @@ class Muestreador:
             try:
                 pid = cliente.api.inspect_container(crudo["Id"])["State"]["Pid"]
             except Exception as error:  # parado entre el listado y el inspect
-                logger.debug("No se pudo inspeccionar %s: %s", _nombre(crudo), error)
+                logger.debug("No se pudo inspeccionar %s: %s", nombreContenedor(crudo), error)
                 continue
             if pid:
-                espacios.append(EspacioRed(_nombre(crudo), pid))
+                espacios.append(EspacioRed(nombreContenedor(crudo), pid))
         return espacios
 
     def muestrear(self) -> int:

@@ -47,7 +47,6 @@
     <symbol id="i-logs" viewBox="0 0 24 24"><path d="M14 3H6v18h12V7zM14 3v4h4M9 12h6M9 16h6"/></symbol>
     <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20h16M7 16v-4M12 16V6M17 16V9"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
-    <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></symbol>
     <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5 7 5 5-5 5M12 18h7"/></symbol>
     <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 2.6-6.4L3 8M3 3v5h5M12 7v5l3 2"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
@@ -82,6 +81,7 @@
       <span class="app-version" data-app-version></span>
       <input id="login-user" type="text" class="form-input" placeholder="Usuario" autocomplete="username" />
       <input id="login-pass" type="password" class="form-input" placeholder="Contraseña" autocomplete="current-password" />
+      <input id="login-code" type="text" class="form-input hidden" placeholder="Código de verificación" aria-label="Código de verificación o de recuperación" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" />
       <div id="login-error" class="login-error hidden"></div>
       <button class="btn-accent login-btn" onclick="doLogin()">Entrar</button>
     </div>
@@ -140,6 +140,8 @@
         <a class="side-link" data-view="imagenes" href="#/imagenes"><svg class="ico" aria-hidden="true"><use href="#i-layers"/></svg>Imágenes<span id="nav-imagenes" class="side-count"></span></a>
         <a class="side-link" data-view="volumenes" href="#/volumenes"><svg class="ico" aria-hidden="true"><use href="#i-disk"/></svg>Volúmenes<span id="nav-volumenes" class="side-count"></span></a>
         <a class="side-link" data-view="redes" href="#/redes"><svg class="ico" aria-hidden="true"><use href="#i-network"/></svg>Redes<span id="nav-redes" class="side-count"></span></a>
+
+        <a class="side-link" data-view="proyectos" href="#/proyectos"><svg class="ico" aria-hidden="true"><use href="#i-logs"/></svg>Proyectos</a>
 
         <div class="side-title">Monitorización</div>
         <a class="side-link" data-view="servidor" href="#/servidor"><svg class="ico" aria-hidden="true"><use href="#i-server"/></svg>Servidor</a>
@@ -214,7 +216,9 @@
         <section id="view-imagenes" class="view hidden">
           <div class="section-header">
             <span id="image-count" class="count-badge"></span>
-            <button class="btn-accent btn-icon section-action" onclick="openPullModal()"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Descargar imagen</button>
+            <span id="image-updates" class="dim image-updates" aria-live="polite"></span>
+            <button id="image-updates-btn" class="btn-icon section-action" onclick="checkImageUpdates()"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>Buscar versiones nuevas</button>
+            <button class="btn-accent btn-icon" onclick="openPullModal()"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Descargar imagen</button>
           </div>
           <div class="table-wrapper">
             <table>
@@ -281,6 +285,20 @@
               </tbody>
             </table>
           </div>
+        </section>
+
+        <!-- Proyectos de Compose -->
+        <section id="view-proyectos" class="view hidden">
+          <div class="section-header">
+            <p id="proj-hint" class="modal-hint"></p>
+            <button id="proj-new" class="btn-green section-action" onclick="openNewProject()" disabled>Nuevo proyecto</button>
+          </div>
+          <section id="proj-output" class="srv-panel copy-job hidden">
+            <h3 id="proj-output-title" aria-live="polite"></h3>
+            <pre id="proj-output-text" class="proj-log"></pre>
+          </section>
+          <div id="proj-list" class="copy-list"><span class="dim">Cargando...</span></div>
+          <section id="proj-external" class="srv-panel proj-external hidden"></section>
         </section>
 
         <!-- Servidor -->
@@ -403,6 +421,12 @@
         <!-- Limpieza -->
         <section id="view-copias" class="view hidden">
           <div id="copy-job"></div>
+          <section class="srv-panel copy-job">
+            <div class="copy-head"><h3>Copias programadas</h3><button id="sched-s3" class="btn-xs section-action" onclick="openS3Form()">Configurar S3</button></div>
+            <p id="sched-where" class="modal-hint"></p>
+            <div id="sched-list" class="copy-list"></div>
+            <div id="sched-before" class="sched-before"></div>
+          </section>
           <section class="srv-panel">
             <h3>Qué guardar</h3>
             <p class="modal-hint">
@@ -414,6 +438,7 @@
               <label title="Sin pausa, una base de datos en uso puede quedar a medias en la copia"><input id="copy-pause" type="checkbox" checked /> Pausar cada contenedor mientras se copia (recomendado)</label>
               <label title="Añade docker inspect: imagen, puertos, volúmenes y variables de entorno"><input id="copy-config" type="checkbox" /> Incluir la configuración (lleva las variables de entorno, con sus contraseñas)</label>
               <button id="copy-start-btn" class="btn-accent section-action" onclick="startCopy()" disabled>Preparar copia</button>
+              <button id="copy-schedule-btn" onclick="openScheduleForm()" disabled>Programar</button>
             </div>
             <div id="copy-list" class="copy-list"></div>
           </section>
@@ -477,6 +502,10 @@
           <span id="faults-container-name"></span>
         </div>
         <div class="modal-actions">
+          <select id="faults-hours" class="filter-input filter-select" aria-label="Periodo de los errores en los logs" onchange="loadFaults()">
+            <option value="24">Últimas 24 horas</option>
+            <option value="">Todos</option>
+          </select>
           <button class="btn-icon" onclick="loadFaults()"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg>Actualizar</button>
           <button class="btn-close" onclick="closeModal('faults-modal')">&#x2715; Cerrar</button>
         </div>
@@ -497,6 +526,12 @@
           <span id="stats-container-name"></span>
         </div>
         <div class="modal-actions">
+          <select id="stats-range" class="filter-input filter-select" aria-label="Periodo" onchange="setStatsRange(this.value)">
+            <option value="">En vivo</option>
+            <option value="24">Últimas 24 horas</option>
+            <option value="168">Últimos 7 días</option>
+            <option value="720">Últimos 30 días</option>
+          </select>
           <button class="btn-close" onclick="closeStatsModal()">&#x2715; Cerrar</button>
         </div>
       </div>
@@ -524,6 +559,7 @@
         <div class="chart-wrap">
           <canvas id="stats-chart"></canvas>
         </div>
+        <p id="stats-note" class="modal-hint hidden"></p>
       </div>
     </div>
   </div>
@@ -544,20 +580,136 @@
     </div>
   </div>
 
-  <!-- ── Modal: Procesos ── -->
+  <!-- ── Modal: En vivo (procesos y conexiones de un contenedor) ── -->
   <div id="proc-modal" class="modal hidden">
-    <div class="modal-content">
+    <div class="modal-content modal-lg">
       <div class="modal-header">
         <div class="modal-title">
-          <span class="modal-label">Procesos</span>
+          <span class="modal-label">En vivo</span>
           <span id="proc-container-name"></span>
         </div>
         <div class="modal-actions">
-          <button onclick="refreshProcs()">&#x21BA; Actualizar</button>
+          <span id="live-updated" class="dim srv-updated"></span>
+          <button id="live-pause" onclick="toggleLivePause()">Pausar</button>
           <button class="btn-close" onclick="closeModal('proc-modal')">&#x2715; Cerrar</button>
         </div>
       </div>
-      <div id="proc-body" class="proc-body"></div>
+      <div class="proc-body">
+        <div id="live-cards" class="srv-cards"></div>
+        <div class="conn-tabs live-tabs">
+          <div class="conn-tablist" role="tablist" aria-label="Actividad del contenedor">
+            <button class="conn-tab active" data-tab="procesos" role="tab" onclick="setLiveTab('procesos')">Procesos</button>
+            <button class="conn-tab" data-tab="conexiones" role="tab" onclick="setLiveTab('conexiones')">Conexiones</button>
+            <button class="conn-tab" data-tab="cambios" role="tab" onclick="setLiveTab('cambios')">Cambios</button>
+            <button class="conn-tab" data-tab="comandos" role="tab" onclick="setLiveTab('comandos')">Comandos</button>
+          </div>
+          <button id="live-top-refresh" class="hidden" onclick="loadLiveTop()">&#x21BA; Actualizar</button>
+        </div>
+        <div id="live-body"></div>
+        <div id="live-top" class="hidden"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── Modal: Copia programada ── -->
+  <div id="sched-modal" class="modal hidden" role="dialog" aria-labelledby="sf-title">
+    <div class="modal-content modal-sm">
+      <div class="modal-header">
+        <div class="modal-title"><span id="sf-title" class="modal-label"></span></div>
+        <div class="modal-actions"><button class="btn-close" onclick="closeModal('sched-modal')">&#x2715; Cerrar</button></div>
+      </div>
+      <div class="pull-body form-stack">
+        <label class="form-label">Nombre <input id="sf-name" type="text" maxlength="60" class="form-input" /></label>
+        <div class="cleanup-controls">
+          <label>Hora <input id="sf-time" type="time" class="form-input" /></label>
+          <div id="sf-days" class="sched-days" role="group" aria-label="Días"></div>
+        </div>
+        <div class="cleanup-controls">
+          <label>Guardar en <select id="sf-target" class="form-input"></select></label>
+          <label>Conservar <input id="sf-keep" type="number" min="1" max="365" class="form-input cleanup-days" /> copias</label>
+        </div>
+        <p class="modal-hint">Carpetas: <span id="sf-folders"></span></p>
+        <label id="sf-replace-wrap" class="sched-check"><input id="sf-replace" type="checkbox" /> <span id="sf-replace-text"></span></label>
+        <label class="sched-check"><input id="sf-pause" type="checkbox" /> Pausar cada contenedor mientras se copia (recomendado)</label>
+        <label class="sched-check"><input id="sf-config" type="checkbox" /> Incluir la configuración, con sus contraseñas</label>
+        <label class="sched-check"><input id="sf-active" type="checkbox" /> Activada</label>
+        <p class="modal-hint">Si el servidor está apagado a esa hora, la copia se hace al arrancar.</p>
+        <div id="sf-error" class="login-error hidden"></div>
+        <button class="btn-green" onclick="saveSchedule()">Guardar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── Modal: S3 ── -->
+  <div id="s3-modal" class="modal hidden" role="dialog" aria-label="Copias en S3">
+    <div class="modal-content modal-sm">
+      <div class="modal-header">
+        <div class="modal-title"><span class="modal-label">Copias en S3</span></div>
+        <div class="modal-actions"><button class="btn-close" onclick="closeModal('s3-modal')">&#x2715; Cerrar</button></div>
+      </div>
+      <div class="pull-body form-stack">
+        <p class="modal-hint">Vale cualquier servicio compatible: AWS, Backblaze B2, Cloudflare R2, Wasabi, MinIO... Las copias se suben sin cifrar: usa un bucket privado y una clave que solo tenga acceso a él.</p>
+        <input id="s3-endpoint" class="form-input" placeholder="https://s3.eu-west-1.amazonaws.com" aria-label="Endpoint" />
+        <input id="s3-region" class="form-input" placeholder="Región (us-east-1 si el servicio no usa)" aria-label="Región" />
+        <input id="s3-bucket" class="form-input" placeholder="Bucket" aria-label="Bucket" />
+        <input id="s3-prefix" class="form-input" placeholder="Carpeta dentro del bucket (opcional)" aria-label="Carpeta dentro del bucket" />
+        <input id="s3-access" class="form-input" placeholder="Clave de acceso" aria-label="Clave de acceso" autocomplete="off" />
+        <input id="s3-secret" type="password" class="form-input" aria-label="Clave secreta" autocomplete="new-password" />
+        <div id="s3-error" class="login-error hidden"></div>
+        <div class="form-actions">
+          <button id="s3-delete" class="btn-red" onclick="deleteS3()">Olvidar</button>
+          <button id="s3-save" class="btn-green" onclick="saveS3()">Probar y guardar</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── Modal: Restaurar ── -->
+  <div id="restore-modal" class="modal hidden" role="dialog" aria-label="Restaurar copia">
+    <div class="modal-content modal-sm">
+      <div class="modal-header">
+        <div class="modal-title"><span class="modal-label">Restaurar</span><span id="rs-when"></span></div>
+        <div class="modal-actions"><button class="btn-close" onclick="closeModal('restore-modal')">&#x2715; Cerrar</button></div>
+      </div>
+      <div class="pull-body form-stack">
+        <select id="rs-what" class="form-input" aria-label="Qué restaurar"></select>
+        <p class="modal-hint">
+          Los contenedores se paran, el contenido actual de sus carpetas se sustituye por el de la copia y vuelven a arrancar.
+          Antes se guarda en el servidor una copia de cómo están ahora, por si hay que volver atrás.
+        </p>
+        <label class="sched-check"><input id="rs-sure" type="checkbox" onchange="q('rs-go').disabled = !this.checked" /> Entiendo que se perderá lo escrito después de esa copia</label>
+        <button id="rs-go" class="btn-red" onclick="doRestore()" disabled>Restaurar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── Modal: Editor de proyecto ── -->
+  <div id="project-modal" class="modal hidden" role="dialog" aria-label="Editor de proyecto">
+    <div class="modal-content modal-lg">
+      <div class="modal-header">
+        <div class="modal-title"><span class="modal-label">Proyecto</span><span id="pe-name"></span></div>
+        <div class="modal-actions">
+          <button id="pe-save" class="btn-green" onclick="saveProject()">Guardar</button>
+          <button class="btn-close" onclick="closeProjectEditor()">&#x2715; Cerrar</button>
+        </div>
+      </div>
+      <div class="pe-body">
+        <input id="pe-new-name" class="form-input hidden" placeholder="Nombre de la carpeta, p. ej. mi-servicio" aria-label="Nombre del proyecto" />
+        <div id="pe-tabs" class="conn-tablist" role="tablist"></div>
+        <pre id="pe-error" class="pe-error hidden" role="alert"></pre>
+        <textarea id="pe-text" class="pe-text" spellcheck="false" autocapitalize="off" wrap="off" oninput="editProjectFile(this.value)"></textarea>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── Modal: Verificación en dos pasos ── -->
+  <div id="twofa-modal" class="modal hidden" role="dialog" aria-label="Verificación en dos pasos">
+    <div class="modal-content modal-sm">
+      <div class="modal-header">
+        <div class="modal-title"><span class="modal-label">Verificación en dos pasos</span></div>
+        <div class="modal-actions"><button class="btn-close" onclick="closeTwoFactor()">&#x2715; Cerrar</button></div>
+      </div>
+      <div id="tf-body" class="pull-body form-stack" onkeydown="submitTwoFactor(event)"></div>
     </div>
   </div>
 
@@ -775,6 +927,8 @@
   <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js" integrity="sha384-AQLWHRKAgdTxkolJcLOELg4E9rE89CPE2xMy3tIRFn08NcGKPTsELdvKomqji+DL" crossorigin="anonymous"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js" integrity="sha384-e6nUZLBkQ86NJ6TVVKAeSaK8jWa3NhkYWZFomE39AvDbQWeie9PlQqM3pmYW5d1g" crossorigin="anonymous"></script>
   <script src="mapa.js"></script>
+  <script src="programadas.js"></script>
+  <script src="proyectos.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

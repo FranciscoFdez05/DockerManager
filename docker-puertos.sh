@@ -99,3 +99,17 @@ ips_de_la_lan() {
         ip -4 -o addr show scope global | awk '{split($4,a,"/"); printf "%s ", a[1]}'
     fi
 }
+
+# Crea las carpetas elegidas en el .env (copias programadas y proyectos de
+# Compose) si no existen. Si las creara Docker al montarlas serían de root y la
+# app, que corre con tu usuario, no podría escribir en ellas.
+preparar_carpetas() {
+    for variable in COPIAS_DIR PROYECTOS_DIR; do
+        carpeta=$(sed -n "s/^$variable=//p" .env | tail -n 1 | tr -d "\"'\r")
+        case "$carpeta" in
+            "") ;;
+            /*) mkdir -p "$carpeta" || { echo "ERROR: no se pudo crear $carpeta ($variable en el .env)" >&2; exit 1; } ;;
+            *) echo "ERROR: $variable tiene que ser una ruta absoluta en el .env: $carpeta" >&2; exit 1 ;;
+        esac
+    done
+}

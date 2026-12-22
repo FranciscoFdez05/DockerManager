@@ -40,9 +40,14 @@ class ContenedorFalso:
         self.name = self.id = nombre
         self.status = "running"
         self.pedidos: list[dict] = []
+        self.previo = b""  # lo que devuelve la búsqueda de errores recientes
+        self.pedidoPrevio: dict = {}
         self._flujos = list(flujos)
 
     def logs(self, **opciones: object):
+        if not opciones["follow"]:
+            self.pedidoPrevio = opciones
+            return iter([self.previo])
         self.pedidos.append(opciones)
         flujo = self._flujos.pop(0)
         if isinstance(flujo, Exception):
@@ -113,6 +118,21 @@ def test_mezcla_contenedores_y_marca_los_fallos():
     assert [l["fallo"] for l in lineas if l["contenedor"] == "web"] == [False, True, True]
     assert [l["texto"] for l in lineas if l["contenedor"] == "db"] == [MARCA.decode() + "lista"]
     assert web.pedidos[0]["tail"] == seguidorLogs.lineasIniciales
+
+
+def test_rescata_los_errores_recientes_sin_repetirlos():
+    antiguo = (b"2026-12-16T09:00:00.000000000Z Telegram: getUpdates: sin respuesta "
+               b"(<urlopen error [Errno 104] Connection reset by peer>). Reintento en 5 s\n")
+    reciente = MARCA + b"ERROR mal\n"
+    web = ContenedorFalso("web", FlujoVivo(reciente + MARCA + b"fin\n"))
+    web.previo = antiguo + MARCA + b"INFO bien\n" + reciente
+    seguidor = SeguidorLogs(crearCliente(web), ["web"], reloj=lambda: 100_000.0)
+    seguidor.iniciar()
+    lineas = recoger(seguidor, 3)
+    seguidor.detener()
+    assert [(l["texto"].encode() + b"\n", l["fallo"]) for l in lineas] == [
+        (antiguo, True), (reciente, True), (MARCA + b"fin\n", False)]
+    assert web.pedidoPrevio["since"] == 100_000 - 24 * 3600
 
 
 def test_si_el_contenedor_se_reinicia_se_le_sigue():

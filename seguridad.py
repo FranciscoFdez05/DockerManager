@@ -64,6 +64,11 @@ def escribirJsonPrivado(ruta: str, datos: Any) -> None:
         raise
 
 
+def leerJson(ruta: str) -> Any | None:
+    """Lee un JSON; ``None`` si no existe o no se puede leer (en ese caso queda en el log)."""
+    return _leerJson(ruta)
+
+
 def _leerJson(ruta: str) -> Any | None:
     try:
         with open(ruta, encoding="utf-8") as archivo:
