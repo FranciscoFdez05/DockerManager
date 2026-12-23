@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import registro  # noqa: E402
 from conexiones import Conexion  # noqa: E402
 from registro import Peticion, RegistroActividad  # noqa: E402
+from telegrama import AvisoEnviado  # noqa: E402
 
 DIA = 86400
 
@@ -190,3 +191,16 @@ def test_persiste_entre_instancias(tmp_path):
     segundo = RegistroActividad(ruta)
     assert len(segundo.consultarAcciones()) == 1
     segundo.cerrar()
+
+
+def test_avisos_se_guardan_caducan_y_tienen_tope(reg, reloj):
+    reg.registrarAviso(AvisoEnviado("logs", "viejo", 1, 1))
+    reloj[0] += 10 * DIA
+    for texto in ("a", "b", "c"):
+        reg.registrarAviso(AvisoEnviado("recursos", texto, 0, 1))
+    assert [a["texto"] for a in reg.consultarAvisos()] == ["c", "b", "a", "viejo"]
+    assert reg.purgar(5) == 1
+    assert reg.limitarFilas(2) == 1
+    filas = reg.consultarAvisos()
+    assert [a["texto"] for a in filas] == ["c", "b"]
+    assert (filas[0]["categoria"], filas[0]["entregados"], filas[0]["destinatarios"]) == ("recursos", 0, 1)

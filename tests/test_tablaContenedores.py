@@ -58,6 +58,11 @@ def test_el_finalizado_no_deja_el_grupo_en_ambar():
     assert "s-running" in html and "2/2 corriendo" in html and "1 finalizado" in html
 
 
+def test_el_grupo_dice_cuantos_tienen_fallos():
+    html = evaluar("groupStateHtml(data.containers)", [WEB, contenedor("db", "tienda", health="unhealthy")])
+    assert "2/2 corriendo" in html and "1 con fallos" in html
+
+
 def test_un_grupo_solo_con_finalizados_sale_en_gris():
     assert evaluar("groupStateHtml(data.containers)", [PERMISOS]) == '<span class="status-dot s-other">1 finalizado</span>'
 
@@ -116,3 +121,35 @@ def test_reinicios_solo_si_los_hay():
     consumos = {"web": {"uptime": 60, "restarts": 0}, "db": {"uptime": 60, "restarts": 1}}
     sin, con = evaluar("[uptimeHtml('web'), uptimeHtml('db')]", [WEB, DB], consumos)
     assert "restarts" not in sin and "1 reinicio automático" in con
+
+
+@pytest.mark.parametrize("estado, texto, esperado", [
+    ("", "", ["web", "db", "permisos"]), ("running", "", ["web"]), ("stopped", "", ["db"]),
+    ("finished", "", ["permisos"]), ("unhealthy", "", ["web"]), ("", "tienda", ["web", "db", "permisos"]),
+    ("running", "db", []),
+])
+def test_filtro(estado, texto, esperado):
+    entradas = [contenedor("web", "tienda", health="unhealthy"), contenedor("db", "tienda", "exited"), PERMISOS]
+    filtro = json.dumps({"state": estado, "text": texto})
+    assert evaluar(f"Object.assign(containerFilter, {filtro}); data.containers.filter(matchesFilter).map(c => c.name)",
+                   entradas) == esperado
+
+
+def test_las_acciones_en_bloque_respetan_lo_protegido_y_el_estado():
+    entradas = [contenedor("caddy", "dm", protegido=True), WEB, contenedor("db", "tienda", "exited")]
+    assert evaluar("['start', 'restart', 'stop'].map(op => bulkTargets(data.containers, op).map(c => c.name))",
+                   entradas) == [["db"], ["caddy", "web"], ["web"]]
+
+
+def test_filtrando_se_abren_los_grupos_plegados():
+    assert evaluar("collapsed['grp:tienda'] = true; const antes = groupOpen('grp:tienda'); "
+                   "containerFilter.text = 'web'; [antes, groupOpen('grp:tienda')]", [WEB]) == [False, True]
+
+
+@pytest.mark.parametrize("entradas, nivel", [
+    ([WEB, DB], "ok"), ([WEB, PERMISOS], "ok"), ([PERMISOS], "off"),
+    ([WEB, contenedor("db", "tienda", "exited")], "warn"), ([contenedor("db", "tienda", "exited")], "bad"),
+    ([WEB, contenedor("db", "tienda", health="unhealthy")], "bad"),
+])
+def test_color_del_grupo(entradas, nivel):
+    assert evaluar("groupLevel(data.containers)", entradas) == nivel

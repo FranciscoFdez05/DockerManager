@@ -73,6 +73,7 @@ fijar_env DOCKER_GID "$(stat -c %g "$DOCKER_SOCK")"
 # solo sitio, compartido con docker-update.sh. Se resuelve más abajo, cuando
 # la imagen ya existe: lo elegido en la web se lee del volumen de datos.
 . ./docker-puertos.sh
+. ./docker-imagen.sh
 
 HOST_LAN_IPS=$(ips_de_la_lan)
 export HOST_LAN_IPS
@@ -90,7 +91,8 @@ preparar_carpetas
 # ── 3. Arranque ─────────────────────────────────────────────────────────────
 # Primero la imagen y después los puertos: lo elegido en Ajustes > HTTPS se lee
 # del volumen con la propia imagen (docker-puertos.sh).
-docker compose build
+# La imagen es la publicada en la release o, si no se puede, una construida aqui.
+preparar_imagen "$DOCKERMANAGER_VERSION"
 resolver_puertos
 docker compose up -d "$@"
 

@@ -65,6 +65,15 @@ Boton = tuple[str, str]  # (texto, dato que devuelve Telegram al pulsarlo; 64 by
 Teclado = list[list[Boton]]  # filas de botones
 
 
+class AvisoEnviado(NamedTuple):
+    """Un aviso que ya se ha intentado enviar, para el historial del panel."""
+
+    categoria: str
+    texto: str  # sin etiquetas HTML
+    entregados: int
+    destinatarios: int
+
+
 class Respuesta(NamedTuple):
     """Mensaje HTML con sus botones."""
 
@@ -403,6 +412,11 @@ class ClienteTelegram:
         return str(valor).replace(self._token, "<token>")
 
 
+def textoPlano(texto: str) -> str:
+    """Quita el formato HTML de un mensaje y deshace el escapado de ``escapar``."""
+    return html.unescape(re.sub(r"</?[a-z][^<>]*>", "", texto))
+
+
 class Notificador:
     """Cola de avisos salientes con un hilo que los envía.
 
@@ -418,12 +432,15 @@ class Notificador:
         ventanaDuplicados: Segundos durante los que un aviso con la misma clave no se repite.
         intervaloEnvio: Pausa entre mensajes (Telegram limita a ~1 mensaje/s por chat).
         reloj: Fuente de tiempo monotónico (inyectable en tests).
+        alEnviar: Recibe cada aviso después de intentar su envío, haya llegado o no.
     """
 
     def __init__(self, cliente: ClienteTelegram, destinatarios: frozenset[int], maxCola: int = 100,
                  ventanaDuplicados: float = 300.0, intervaloEnvio: float = 1.0,
-                 reloj: Callable[[], float] = time.monotonic) -> None:
+                 reloj: Callable[[], float] = time.monotonic,
+                 alEnviar: Callable[[AvisoEnviado], None] | None = None) -> None:
         self._cliente = cliente
+        self._alEnviar = alEnviar
         self._destinatarios = destinatarios
         self._cola: queue.Queue[tuple] = queue.Queue(maxsize=maxCola)
         self._ventana = ventanaDuplicados
@@ -435,13 +452,15 @@ class Notificador:
         self._parada = threading.Event()
         self._hilo: threading.Thread | None = None
 
-    def notificar(self, texto: str, clave: str | None = None, teclado: Teclado | None = None) -> bool:
+    def notificar(self, texto: str, clave: str | None = None, teclado: Teclado | None = None,
+                  categoria: str = "") -> bool:
         """Encola un aviso sin bloquear.
 
         Args:
             texto: Mensaje HTML (los valores dinámicos ya escapados con ``escapar``).
             clave: Identifica avisos equivalentes para no repetirlos; por defecto el propio texto.
             teclado: Botones que acompañan al aviso.
+            categoria: Con la que se guarda en el historial.
 
         Returns:
             True si se encoló; False si era un duplicado o la cola estaba llena.
@@ -453,7 +472,7 @@ class Notificador:
             if clave in self._recientes:
                 return False
             try:
-                self._cola.put_nowait((texto, teclado) if teclado else (texto,))
+                self._cola.put_nowait((categoria, texto, teclado) if teclado else (categoria, texto))
             except queue.Full:
                 self._descartados += 1
                 return False
@@ -470,16 +489,25 @@ class Notificador:
             True si había un aviso; False si la cola seguía vacía.
         """
         try:
-            texto, *extra = self._cola.get(timeout=espera)
+            categoria, texto, *extra = self._cola.get(timeout=espera)
         except queue.Empty:
             return False
         with self._cerrojo:
             descartados, self._descartados = self._descartados, 0
         if descartados:
             texto += f"\n\n<i>{descartados} avisos descartados por exceso de mensajes.</i>"
-        for chatId in self._destinatarios:
-            self._enviarA(chatId, texto, *extra)
+        entregados = sum([self._enviarA(chatId, texto, *extra) for chatId in self._destinatarios])
+        self._anotar(AvisoEnviado(categoria, textoPlano(recortar(texto)), entregados, len(self._destinatarios)))
         return True
+
+    def _anotar(self, aviso: AvisoEnviado) -> None:
+        if self._alEnviar is None:
+            return
+        try:
+            self._alEnviar(aviso)
+        except Exception:
+            # Sin historial se sigue avisando: el hilo de envío no puede caer.
+            logger.exception("No se pudo guardar un aviso de Telegram en el historial")
 
     def iniciar(self) -> None:
         """Arranca el hilo de envío (daemon)."""
@@ -500,19 +528,21 @@ class Notificador:
         while self.enviarSiguiente(espera=0):
             pass
 
-    def _enviarA(self, chatId: int, *mensaje: Any) -> None:
+    def _enviarA(self, chatId: int, *mensaje: Any) -> bool:
         try:
             self._cliente.enviarMensaje(chatId, *mensaje)
-            return
+            return True
         except ErrorTelegram as error:
             if not error.reintentarEn or error.reintentarEn > maxEsperaReintentoSegundos:
                 logger.warning("No se pudo enviar un aviso por Telegram: %s", error)
-                return
+                return False
             self._parada.wait(error.reintentarEn)
         try:
             self._cliente.enviarMensaje(chatId, *mensaje)
+            return True
         except ErrorTelegram as error:
             logger.warning("No se pudo enviar un aviso por Telegram tras reintentar: %s", error)
+            return False
 
 
 def mensajeAutorizado(actualizacion: dict, idsPermitidos: frozenset[int]) -> dict | None:
@@ -832,7 +862,7 @@ class ServicioTelegram:
         """
         if not self.acepta(categoria):
             return False
-        return self._notificador.notificar(texto, clave, teclado)
+        return self._notificador.notificar(texto, clave, teclado, categoria)
 
     def enviarPrueba(self, texto: str) -> bool:
         """Encola un mensaje de prueba sin filtrar por categoría.
@@ -846,11 +876,11 @@ class ServicioTelegram:
         Returns:
             True si se encoló; False si la cola estaba llena o era un duplicado.
         """
-        return self._notificador.notificar(texto)
+        return self._notificador.notificar(texto, categoria="prueba")
 
     def notificarSiempre(self, texto: str, clave: str | None = None) -> bool:
         """Encola un aviso sin filtrar por categoría (cambios de la propia configuración)."""
-        return self._notificador.notificar(texto, clave)
+        return self._notificador.notificar(texto, clave, categoria="seguridad")
 
     def iniciar(self, anterior: "ServicioTelegram | None" = None) -> None:
         """Arranca los hilos de envío y recepción.
@@ -880,7 +910,8 @@ class ServicioTelegram:
 
 def construir(token: str, idsTexto: str, categoriasTexto: str, comandos: Comandos,
               timeout: float, menu: ManejadorPulsaciones | None = None,
-              comandosVisibles: Sequence[tuple[str, str]] = ()) -> ServicioTelegram | None:
+              comandosVisibles: Sequence[tuple[str, str]] = (),
+              alEnviar: Callable[[AvisoEnviado], None] | None = None) -> ServicioTelegram | None:
     """Factory: crea el servicio a partir de la configuración, o None si queda desactivado.
 
     Cualquier dato que falte o no sea válido desactiva Telegram entero, con un
@@ -894,6 +925,7 @@ def construir(token: str, idsTexto: str, categoriasTexto: str, comandos: Comando
         timeout: Timeout de las peticiones a la Bot API.
         menu: Atiende los botones (ver ``Receptor``).
         comandosVisibles: Comandos que Telegram sugiere al escribir ``/`` (ver ``Receptor``).
+        alEnviar: Recibe cada aviso enviado (ver ``Notificador``).
 
     Returns:
         El servicio sin arrancar, o None.
@@ -916,4 +948,4 @@ def construir(token: str, idsTexto: str, categoriasTexto: str, comandos: Comando
         return None
     logger.info("Telegram activado para %d usuario(s); avisos: %s", len(ids), ", ".join(sorted(categorias)))
     receptor = Receptor(cliente, ids, comandos, menu=menu, comandosVisibles=comandosVisibles)
-    return ServicioTelegram(Notificador(cliente, ids), receptor, categorias)
+    return ServicioTelegram(Notificador(cliente, ids, alEnviar=alEnviar), receptor, categorias)

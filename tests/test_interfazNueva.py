@@ -25,7 +25,7 @@ const contexto = vm.createContext({
   console, dato, window: { addEventListener: nada }, document: { addEventListener: nada, getElementById: elemento },
   location: { hash: '' }, localStorage: { getItem: () => null, setItem: nada }, setTimeout: nada, setInterval: nada,
 });
-for (const fichero of ['mapa.js', 'programadas.js', 'proyectos.js', 'app.js'])
+for (const fichero of ['mapa.js', 'programadas.js', 'proyectos.js', 'inicio.js', 'app.js'])
   vm.runInContext(fs.readFileSync(`${estaticos}/${fichero}`, 'utf8'), contexto);
 process.stdout.write(JSON.stringify(vm.runInContext(expresion, contexto)) ?? 'null');
 """
@@ -92,3 +92,42 @@ def test_el_final_de_una_restauracion_no_se_confunde_con_el_de_una_copia():
 def test_el_editor_conserva_los_saltos_de_linea_del_fichero():
     assert evaluar("fromEditor(toEditor(dato), dato)", "a\r\nb\r\n") == "a\r\nb\r\n"
     assert evaluar("fromEditor(toEditor(dato), dato)", "a\nb\n") == "a\nb\n"
+
+
+def test_los_avisos_salen_escapados_y_marcan_los_no_entregados():
+    aviso = {"id": 1, "momento": 1, "categoria": MALO, "texto": MALO, "entregados": 1, "destinatarios": 1}
+    html = evaluar("alertHtml(dato)", aviso)
+    assert "<img" not in html and "ev-bad" not in html
+    assert "No se pudo entregar" in evaluar("alertHtml(dato)", {**aviso, "entregados": 0})
+    assert "1 de 2" in evaluar("alertHtml(dato)", {**aviso, "destinatarios": 2})
+
+
+def contenedor(**cambios: object) -> dict:
+    return {"id": "c1", "name": "web", "project": "tienda", "status": "running", "image": "img", "health": None, **cambios}
+
+
+SERVIDOR = {"cpu_pct": 5, "mem_pct": 50, "disk_pct": 7, "cpu_temp": 44, "temp_warn": 75, "temp_crit": 90}
+
+
+@pytest.mark.parametrize("cambios, servidor, niveles", [
+    ({}, {}, []),
+    ({"status": "exited", "finalizado": True}, {}, []),
+    ({"status": "exited"}, {}, ["crit"]),
+    ({"health": "unhealthy"}, {}, ["crit"]),
+    ({"status": "paused"}, {"disk_pct": 96}, ["crit", "warn"]),
+    ({"imagen_nueva": True}, {"cpu_temp": 80}, ["warn", "info"]),
+    ({}, {"cpu_temp": None}, []),
+])
+def test_inicio_avisa_de_lo_que_requiere_atencion(cambios, servidor, niveles):
+    dato = {"contenedores": [contenedor(**cambios)], "servidor": {**SERVIDOR, **servidor}}
+    assert evaluar("homeIssues(dato.contenedores, dato.servidor).map(i => i.level)", dato) == niveles
+
+
+def test_una_version_nueva_no_es_un_problema():
+    html = evaluar("homeStatusHtml(homeIssues(dato, null), dato)", [contenedor(imagen_nueva=True)])
+    assert "Todo funciona correctamente" in html and "1 de 1 contenedor en marcha" in html
+
+
+def test_inicio_escapa_los_nombres():
+    malo = contenedor(name=MALO, project=MALO, status="exited")
+    assert "<img" not in evaluar("homeIssuesHtml(homeIssues(dato, null)) + homeStacksHtml(dato)", [malo])

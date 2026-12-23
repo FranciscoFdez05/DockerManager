@@ -117,7 +117,7 @@ class NotificadorFalso:
         self.resultado = resultado
         self.textos = []
 
-    def notificar(self, texto, clave=None):
+    def notificar(self, texto, clave=None, categoria=""):
         self.textos.append(texto)
         return self.resultado
 

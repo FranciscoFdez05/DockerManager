@@ -11,8 +11,9 @@ let statsChart = null;
 let currentLogId = null;
 let currentLogName = null;
 let prevContainerStates = {};
-const data = { containers: [], images: [], volumes: [], networks: [] };
+const data = { containers: [], images: [], volumes: [], networks: [], host: null, loaded: false, error: '' };
 const collapsed = loadCollapsed();
+const selected = new Set();  // ids marcados en la tabla de contenedores
 const chartBuf = { labels: [], cpu: [], mem: [] };
 const MAX_CHART_PTS = 60;
 
@@ -74,9 +75,10 @@ document.addEventListener('click', e => {
 // funcionan recargar, atrás, los favoritos y abrir dos vistas en dos pestañas.
 // open/close arrancan y paran lo que cada vista consulta, para no pedir datos
 // que no se ven. refresh es lo que hace el botón «Actualizar» de la cabecera.
-const DEFAULT_VIEW = 'contenedores';
+const DEFAULT_VIEW = 'inicio';
 const VIEWS = {
-  contenedores: { title: 'Contenedores', desc: 'Estado y acciones, agrupados por stack', open: refreshMiniStats, refresh: loadAll },
+  inicio: { title: 'Inicio', desc: 'Estado general del servidor y de los contenedores', open: () => openHome(), close: () => closeHome(), refresh: () => refreshHome() },
+  contenedores: { title: 'Contenedores', desc: 'Estado y acciones, agrupados por stack', open: openContainers, refresh: loadAll },
   imagenes: { title: 'Imágenes', desc: 'Imágenes descargadas y quién las usa', open: loadImageUpdates, refresh: () => { loadAll(); loadImageUpdates(); } },
   volumenes: { title: 'Volúmenes', desc: 'Datos persistentes de los contenedores', refresh: loadAll },
   redes: { title: 'Redes', desc: 'Redes definidas en Docker', refresh: loadAll },
@@ -85,6 +87,7 @@ const VIEWS = {
   actividad: { title: 'Actividad', desc: 'Procesos, conexiones abiertas y tráfico en tiempo real', open: openActivity, close: closeActivity, refresh: () => loadActivity(true) },
   eventos: { title: 'Eventos', desc: 'Qué les ha pasado a los contenedores y cuándo', open: openEvents, close: closeEvents, refresh: loadEvents },
   registros: { title: 'Registros', desc: 'Logs en vivo de varios contenedores a la vez', open: openFeed, close: closeFeed, refresh: openFeed },
+  avisos: { title: 'Avisos', desc: 'Todo lo que se ha avisado por Telegram', open: openAlerts, close: closeAlerts, refresh: loadAlerts },
   conexiones: { title: 'Conexiones', desc: 'Historial de quién se conecta a cada contenedor y al panel', open: openConnections, refresh: loadConnections },
   sistema: { title: 'Sistema', desc: 'Información de Docker y del host', open: openSystemInfo, refresh: openSystemInfo },
   copias: { title: 'Copias', desc: 'Guarda las carpetas importantes de los contenedores: ahora o a una hora fija', open: openCopies, refresh: openCopies },
@@ -166,7 +169,7 @@ const UPDATE_STEPS = [
   { label: 'El servidor recoge la petición', weight: 8, estimate: 20 },
   { label: 'Comprobar el estado local', weight: 3, estimate: 3 },
   { label: 'Descargar la versión nueva', weight: 7, estimate: 10 },
-  { label: 'Construir la imagen', weight: 58, estimate: 150 },
+  { label: 'Preparar la imagen', weight: 58, estimate: 150 },
   { label: 'Reiniciar con la versión nueva', weight: 12, estimate: 20 },
   { label: 'Comprobar que responde', weight: 12, estimate: 15 },
 ];
@@ -566,7 +569,7 @@ function paintUpdateModal(d) {
   const restart = 'DockerManager se reiniciará: estará un par de ' +
     'minutos sin responder. Si la versión nueva no arranca, el servidor vuelve solo a la anterior.';
   q('um-explain').textContent = upd.hasNew === false
-    ? `Ya estás en la última publicada (${d.version}): se volverá a construir la misma versión, sin novedades. ${restart}`
+    ? `Ya estás en la última publicada (${d.version}): se volverá a instalar la misma versión, sin novedades. ${restart}`
     : restart;
 
   // El aviso (vigilante ausente, último fallo) es el mismo que el del desplegable.
@@ -1365,7 +1368,7 @@ function settingsUpdates(d) {
       body: `
         ${stList([
           stRow('Instalada', null, stValue(d.version)),
-          stRow('Publicada', `En la rama <code>${esc(a.rama)}</code> de GitHub.`, `${tag} ${stValue(upd.published || '—')}`),
+          stRow('Publicada', 'Última release en GitHub.', `${tag} ${stValue(upd.published || '—')}`),
           stRow('Vigilante del host', u && !u.vigilanteVisto
             ? 'Instálalo una vez con <code>sudo ./tools/actualizador/instalar-vigilante.sh</code>.' : null, watcher),
         ])}
@@ -1381,7 +1384,7 @@ function settingsUpdates(d) {
       body: stList([
         stRow('Comprobar versiones', null, stValue(stYesNo(a.comprobar))),
         stRow('Repositorio', null, stValue(a.repositorio)),
-        stRow('Rama', null, stValue(a.rama)),
+        stRow('Rama', 'Solo se usa si el repositorio no tiene releases.', stValue(a.rama)),
         stRow('Caché de la respuesta', '«Comprobar ahora» se la salta.', stValue(`${a.cacheHoras} h`)),
         stRow('Timeout', null, stValue(`${a.timeoutSegundos} s`)),
       ]),
@@ -1573,10 +1576,15 @@ async function loadContainers() {
     if (data.volumes.length) renderVolumes(data.volumes);
     renderSummary();
     setDockerStatus(true);
+    data.error = '';
+    data.loaded = true;
+    renderHome();
   } catch (err) {
     setDockerStatus(false);
+    data.error = err.message;
+    renderHome();
     q('containers-body').innerHTML =
-      `<tr><td colspan="6" class="empty" style="color:var(--red)">Error: ${esc(err.message)}</td></tr>`;
+      `<tr><td colspan="7" class="empty" style="color:var(--red)">Error: ${esc(err.message)}</td></tr>`;
   }
 }
 
@@ -1621,6 +1629,8 @@ async function loadHostStats() {
     const res = await fetch('/api/system/host');
     if (!res.ok) return;
     const d = await res.json();
+    data.host = d;
+    renderHome();
     q('host-stats-bar').innerHTML =
       `<span class="hstat">CPU <b>${d.cpu_pct.toFixed(1)}%</b></span>` +
       `<span class="hstat">RAM <b>${d.mem_pct.toFixed(1)}%</b> <small>${fmtBytes(d.mem_used)}/${fmtBytes(d.mem_total)}</small></span>` +
@@ -1647,8 +1657,8 @@ function renderSummary() {
     return view ? `<a class="sum-card ${cls}" href="#/${view}">${body}</a>` : `<div class="sum-card ${cls}">${body}</div>`;
   };
   q('summary').innerHTML =
-    card('Contenedores', `${running}<small>/${expected}</small>`, 'corriendo / total' + (finished ? ` · ${plural(finished, 'finalizado', 'finalizados')}` : ''), { cls: running === expected ? '' : 'warn' }) +
-    card('Stacks', new Set(c.map(x => x.project).filter(Boolean)).size, 'proyectos compose') +
+    card('Contenedores', `${running}<small>/${expected}</small>`, 'corriendo / total' + (finished ? ` · ${plural(finished, 'finalizado', 'finalizados')}` : ''), { cls: running === expected ? '' : 'warn', view: 'contenedores' }) +
+    card('Stacks', new Set(c.map(x => x.project).filter(Boolean)).size, 'proyectos compose', { view: 'contenedores' }) +
     card('Imágenes', data.images.length, '0 sin usar', { view: 'imagenes', unused: unusedImgs }) +
     card('Volúmenes', data.volumes.length, '0 sin usar', { view: 'volumenes', unused: unusedVols }) +
     card('Redes', data.networks.length, 'definidas', { view: 'redes' });
@@ -1659,11 +1669,12 @@ function renderSummary() {
 }
 
 // Cabecera de grupo colapsable, común a las tres tablas
-function groupRow(key, title, meta, cols, extra = '') {
-  const closed = !!collapsed[key];
-  return `<tr class="group-row" data-key="${esc(key)}"><td colspan="${cols}">
+function groupRow(key, title, meta, cols, extra = '', { select = '', cls = '', filtering = false } = {}) {
+  // Filtrando, los grupos salen siempre abiertos: plegados esconderían coincidencias.
+  const closed = !filtering && !!collapsed[key];
+  return `<tr class="group-row ${cls}" data-key="${esc(key)}">${select && `<td class="col-sel">${select}</td>`}<td colspan="${cols}">
     <div class="group-head">
-      <button class="group-toggle" data-key="${esc(key)}" onclick="toggleGroup(this.dataset.key)" aria-expanded="${!closed}" title="${closed ? 'Expandir' : 'Contraer'}">${svgIcon('chevron')}</button>
+      <button class="group-toggle" data-key="${esc(key)}" onclick="toggleGroup(this.dataset.key)" aria-expanded="${!closed}" title="${closed ? 'Expandir' : 'Contraer'}"${filtering ? ' disabled' : ''}>${svgIcon('chevron')}</button>
       <span class="group-title">${esc(title)}</span>
       <span class="group-meta">${meta}</span>
       <span class="group-extra">${extra}</span>
@@ -1744,9 +1755,18 @@ function countStates(list) {
 function groupStateHtml(items) {
   const { running, expected, finished } = countStates(items);
   const done = finished ? plural(finished, 'finalizado', 'finalizados') : '';
+  const sick = items.filter(c => c.health === 'unhealthy').length;
   if (!expected) return `<span class="status-dot s-other">${done}</span>`;
   const cls = running === expected ? 's-running' : running ? 's-paused' : 's-exited';
-  return `<span class="status-dot ${cls}">${running}/${expected} corriendo</span>${done && ` · ${done}`}`;
+  return `<span class="status-dot ${cls}">${running}/${expected} corriendo</span>${sick ? ` · <span class="ev-bad">${sick} con fallos</span>` : ''}${done && ` · ${done}`}`;
+}
+
+// Color del grupo: rojo si algo falla o está todo parado, ámbar si falta alguno.
+function groupLevel(items) {
+  const { running, expected } = countStates(items);
+  if (!expected) return 'off';
+  if (!running || items.some(c => c.health === 'unhealthy')) return 'bad';
+  return running < expected ? 'warn' : 'ok';
 }
 
 const HEALTH_LABELS = { healthy: 'Sano', starting: 'Comprobando' };
@@ -1828,10 +1848,11 @@ function containerRow(c) {
   const newImage = c.imagen_nueva
     ? '<div class="cell-sub"><span class="img-new" title="El registro tiene una versión más reciente de esta etiqueta. Para usarla hay que recrear el contenedor.">versión nueva</span></div>' : '';
 
-  return `<tr data-name="${esc((c.name + ' ' + (c.project || '') + ' ' + c.image).toLowerCase())}" data-state="${isRunning || c.finalizado ? state : 'stopped'}" data-group="${esc(containerGroup(c))}">
+  return `<tr class="${selected.has(c.id) ? 'selected' : ''}" data-id="${esc(c.id)}" data-state="${filterStateOf(c)}">
+    <td class="col-sel"><input type="checkbox" class="sel-box" data-id="${esc(c.id)}" onchange="toggleSelected(this.dataset.id, this.checked)" aria-label="Seleccionar ${esc(c.name)}"${selected.has(c.id) ? ' checked' : ''} /></td>
     <td title="${esc(c.name)}"><span class="mono cell-name">${esc(c.name)}</span>${service}</td>
     <td title="${esc(c.image)}"><span class="mono dim">${esc(shortImage(c.image))}</span>${newImage}</td>
-    <td><span class="status-dot ${cls}">${label}</span>${stateSub}</td>
+    <td><span class="state-pill"><span class="status-dot ${cls}">${label}</span></span>${stateSub}</td>
     <td>${ports}</td>
     <td>${statsCell}</td>
     <td class="col-actions"><div class="actions actions-grid">${acts}</div></td>
@@ -1905,7 +1926,7 @@ function sortedGroups(list) {
 // el grupo plegado no se consulta el consumo, así que tampoco se enseña.
 function groupUsageHtml(key, items) {
   const running = items.filter(c => c.status === 'running');
-  if (collapsed[key] || running.length < 2) return '';
+  if (!groupOpen(key) || running.length < 2) return '';
   if (!running.every(c => { const s = miniStats.get(c.id); return s?.cpu != null && s?.mem != null; })) return '';
   return ` · CPU <b>${usageOf(items, 'cpu').toFixed(2)}%</b> · RAM <b>${fmtBytes(usageOf(items, 'mem'))}</b>`;
 }
@@ -1923,27 +1944,157 @@ function renderContainers(list) {
 
 function paintContainers() {
   const list = data.containers;
+  const shown = list.filter(matchesFilter);
+  const filtering = isFiltering();
+  // Lo que deja de verse o ya no existe se deselecciona: una acción en bloque no debe tocar nada oculto.
+  const ids = new Set(shown.map(c => c.id));
+  selected.forEach(id => { if (!ids.has(id)) selected.delete(id); });
   paintSortHeaders();
-  q('container-count').textContent = `${list.length} total`;
-  if (!list.length) {
-    q('containers-body').innerHTML = '<tr><td colspan="6" class="empty">Sin contenedores</td></tr>';
+  paintStateTabs();
+  q('container-count').textContent = filtering ? `${shown.length} de ${list.length}` : '';
+  rebuildGroupTitles();
+  if (!shown.length) {
+    q('containers-body').innerHTML = `<tr><td colspan="7" class="empty">${list.length
+      ? 'Ningún contenedor coincide con el filtro. <button class="btn-xs" onclick="clearContainerFilter()">Quitar filtro</button>'
+      : 'Sin contenedores'}</td></tr>`;
+    paintSelection();
     return;
   }
 
-  rebuildGroupTitles();
   let html = '';
-  sortedGroups(list).forEach(([key, items]) => {
+  sortedGroups(shown).forEach(([key, visible]) => {
     const k = esc(key);
+    // Los totales y las acciones del grupo son de todo el stack, también filtrando.
+    const items = list.filter(c => groupKeyOf(c) === key);
+    const title = groupTitleOf(key);
     const bulk = items.length < 2 ? '' :
       `<button class="btn-xs btn-green" onclick="groupAction(this.dataset.k,'start')" data-k="${k}" title="Iniciar todos">${svgIcon('play')}Iniciar</button>` +
       `<button class="btn-xs btn-yellow" onclick="groupAction(this.dataset.k,'restart')" data-k="${k}" title="Reiniciar todos">${svgIcon('refresh')}Reiniciar</button>` +
       `<button class="btn-xs btn-red" onclick="groupAction(this.dataset.k,'stop')" data-k="${k}" title="Detener todos">${svgIcon('stop')}Detener</button>`;
-    html += groupRow(key, groupTitleOf(key), `${plural(items.length, 'contenedor', 'contenedores')} · ${groupStateHtml(items)}<span id="gstat-${k}">${groupUsageHtml(key, items)}</span>`, 6, bulk);
-    if (!collapsed[key]) html += items.map(containerRow).join('');
+    const select = `<input type="checkbox" class="sel-box" data-key="${k}" onchange="toggleSelectedGroup(this.dataset.key, this.checked)" aria-label="Seleccionar el grupo ${esc(title)}" />`;
+    html += groupRow(key, title, `${plural(items.length, 'contenedor', 'contenedores')} · ${groupStateHtml(items)}<span id="gstat-${k}">${groupUsageHtml(key, items)}</span>`, 6, bulk,
+      { select, cls: `g-${groupLevel(items)}`, filtering });
+    if (groupOpen(key)) html += visible.map(containerRow).join('');
   });
   q('containers-body').innerHTML = html;
+  paintSelection();
+}
 
-  filterContainers();
+// ── Filtro ─────────────────────────────────────────────────────────────────
+const STATE_TABS = [
+  ['', 'Todos'], ['running', 'Corriendo'], ['stopped', 'Detenidos'], ['unhealthy', 'Con fallos'], ['finished', 'Finalizados'],
+];
+const containerFilter = { state: '', text: '' };
+
+function isFiltering() { return !!(containerFilter.state || containerFilter.text); }
+function groupOpen(key) { return isFiltering() || !collapsed[key]; }
+
+function filterStateOf(c) {
+  const state = stateOf(c);
+  return state === 'running' || state === 'finished' ? state : 'stopped';
+}
+
+function inState(c, state) {
+  return !state || (state === 'unhealthy' ? c.health === 'unhealthy' : filterStateOf(c) === state);
+}
+
+function matchesFilter(c) {
+  return inState(c, containerFilter.state) &&
+    `${c.name} ${c.project || ''} ${c.image}`.toLowerCase().includes(containerFilter.text);
+}
+
+function paintStateTabs() {
+  q('state-tabs').innerHTML = STATE_TABS.map(([state, label]) => {
+    const n = data.containers.filter(c => inState(c, state)).length;
+    const active = containerFilter.state === state;
+    // Una pestaña vacía solo estorba, salvo que sea la elegida.
+    if (!n && state && !active) return '';
+    return `<button type="button" class="seg ${active ? 'active' : ''} ${state && `seg-${state}`}" aria-pressed="${active}" onclick="setContainerState('${state}')">${label}<span>${n}</span></button>`;
+  }).join('');
+}
+
+function setContainerState(state) {
+  containerFilter.state = state;
+  applyContainerFilter();
+}
+
+function filterContainers() {
+  containerFilter.text = q('filter-input').value.trim().toLowerCase();
+  applyContainerFilter();
+}
+
+function clearContainerFilter() {
+  q('filter-input').value = '';
+  containerFilter.state = containerFilter.text = '';
+  applyContainerFilter();
+}
+
+function applyContainerFilter() {
+  paintContainers();
+  // Al filtrar se abren grupos plegados, de los que aún no hay consumo.
+  if (data.containers.some(c => c.status === 'running' && groupOpen(groupKeyOf(c)) && matchesFilter(c) && !miniStats.has(c.id))) refreshMiniStats();
+}
+
+// ── Selección ──────────────────────────────────────────────────────────────
+function toggleSelected(id, on) {
+  if (on) selected.add(id); else selected.delete(id);
+  paintSelection();
+}
+
+function toggleSelectedGroup(key, on) {
+  data.containers.filter(c => groupKeyOf(c) === key && matchesFilter(c))
+    .forEach(c => { if (on) selected.add(c.id); else selected.delete(c.id); });
+  paintSelection();
+}
+
+function toggleSelectedAll(on) {
+  selected.clear();
+  if (on) data.containers.filter(matchesFilter).forEach(c => selected.add(c.id));
+  paintSelection();
+}
+
+function setBox(box, items) {
+  const n = items.filter(c => selected.has(c.id)).length;
+  box.checked = n > 0 && n === items.length;
+  box.indeterminate = n > 0 && n < items.length;
+}
+
+// Solo toca casillas y barra: repintar la tabla quitaría el foco del teclado.
+function paintSelection() {
+  const shown = data.containers.filter(matchesFilter);
+  document.querySelectorAll('#containers-body tr[data-id]').forEach(row => {
+    const on = selected.has(row.dataset.id);
+    row.classList.toggle('selected', on);
+    row.querySelector('.sel-box').checked = on;
+  });
+  document.querySelectorAll('#containers-body .group-row .sel-box').forEach(box =>
+    setBox(box, shown.filter(c => groupKeyOf(c) === box.dataset.key)));
+  setBox(q('select-all'), shown);
+  const chosen = selectedContainers();
+  q('bulk-bar').classList.toggle('hidden', !chosen.length);
+  q('bulk-count').textContent = plural(chosen.length, 'seleccionado', 'seleccionados');
+  q('bulk-names').textContent = chosen.map(c => c.name).join(', ');
+  ['start', 'restart', 'stop'].forEach(op => { q(`bulk-${op}`).disabled = !bulkTargets(chosen, op).length; });
+}
+
+function selectedContainers() { return data.containers.filter(c => selected.has(c.id)); }
+
+async function selectionAction(op) {
+  // El título cuenta los afectados: de lo elegido se saltan los protegidos y los que ya están así.
+  const targets = bulkTargets(selectedContainers(), op);
+  await runBulk(plural(targets.length, 'contenedor', 'contenedores'), targets, op, true);
+}
+
+// ── Entrada a la vista ─────────────────────────────────────────────────────
+let pendingGroup = null;  // grupo que hay que enseñar al abrir, elegido en Inicio
+
+function openContainers() {
+  refreshMiniStats();
+  if (!pendingGroup) return;
+  const key = pendingGroup;
+  pendingGroup = null;
+  const row = [...document.querySelectorAll('#containers-body .group-row')].find(r => r.dataset.key === key);
+  row?.scrollIntoView({ block: 'start' });
 }
 
 // Último consumo de cada contenedor: al repintar la tabla se enseña este en vez
@@ -1972,26 +2123,38 @@ function uptimeHtml(id) {
   return `<span title="Tiempo encendido">${shortUptime(s.uptime)}</span>${restarts}`;
 }
 
-// Una petición por contenedor: solo con la tabla a la vista.
+// Una petición por contenedor: solo con la tabla o Inicio a la vista.
 async function refreshMiniStats() {
-  if (currentView !== 'contenedores') return;
-  await Promise.all(data.containers.filter(c => c.status === 'running' && !collapsed[containerGroup(c)])
+  const home = currentView === 'inicio';
+  if (!home && currentView !== 'contenedores') return;
+  await Promise.all(data.containers.filter(c => c.status === 'running' && (home || groupOpen(containerGroup(c))))
       .map(c => loadMiniStats(c)));
   // Al final y no con cada respuesta: las filas no deben bailar mientras llegan.
   if (containerSort.key !== 'name') paintContainers();
+  renderHome();
 }
 
-async function groupAction(key, op) {
-  const verb = { start: 'iniciar', stop: 'detener', restart: 'reiniciar' }[op];
-  const title = groupTitleOf(key);
-  const targets = data.containers.filter(c => groupKeyOf(c) === key &&
-    (op === 'start' ? c.status !== 'running' : c.status === 'running') &&
+// Sobre cuáles tiene efecto la acción.
+function bulkTargets(items, op) {
+  return items.filter(c => (op === 'start' ? c.status !== 'running' : c.status === 'running') &&
     !(op === 'stop' && c.protegido));  // el proxy de esta web se queda en marcha
+}
+
+function groupAction(key, op) {
+  return runBulk(groupTitleOf(key), bulkTargets(data.containers.filter(c => groupKeyOf(c) === key), op), op);
+}
+
+async function runBulk(title, targets, op, listNames = false) {
+  const verb = { start: 'iniciar', stop: 'detener', restart: 'reiniciar' }[op];
   if (!targets.length) { toast(`${title}: nada que ${verb}`, 'info'); return; }
-  if (op !== 'start' && !confirm(`¿${verb[0].toUpperCase() + verb.slice(1)} ${plural(targets.length, 'contenedor', 'contenedores')} de "${title}"?`)) return;
+  const what = plural(targets.length, 'contenedor', 'contenedores');
+  const question = listNames ? `${what}?\n\n${targets.map(c => c.name).join('\n')}` : `${what} de "${title}"?`;
+  if (op !== 'start' && !confirm(`¿${verb[0].toUpperCase() + verb.slice(1)} ${question}`)) return;
   toast(`${title}: ${verb}…`, 'info');
   const results = await Promise.allSettled(targets.map(async c => {
-    const res = await fetch(`/api/containers/${c.id}/${op}`, { method: 'POST' });
+    // Docker no arranca uno pausado: hay que reanudarlo.
+    const real = op === 'start' && c.status === 'paused' ? 'unpause' : op;
+    const res = await fetch(`/api/containers/${c.id}/${real}`, { method: 'POST' });
     if (!res.ok) throw new Error(`${c.name}: ${await apiError(res)}`);
   }));
   const failed = results.filter(r => r.status === 'rejected');
@@ -2019,22 +2182,6 @@ async function loadMiniStats(c) {
     if (up) up.innerHTML = uptimeHtml(id);
     paintGroupUsage(containerGroup(c));
   } catch (_) {}
-}
-
-function filterContainers() {
-  const text = (q('filter-input').value || '').toLowerCase();
-  const state = q('status-filter').value;
-  const filtering = !!(text || state);
-  const visible = new Set();
-  document.querySelectorAll('#containers-body tr[data-name]').forEach(row => {
-    const show = row.dataset.name.includes(text) && (!state || row.dataset.state === state);
-    row.style.display = show ? '' : 'none';
-    if (show) visible.add(row.dataset.group);
-  });
-  // Filtrando, se ocultan las cabeceras de grupos sin coincidencias
-  document.querySelectorAll('#containers-body tr.group-row').forEach(row => {
-    row.style.display = !filtering || visible.has(row.dataset.key) ? '' : 'none';
-  });
 }
 
 // ── Versiones nuevas de las imágenes ───────────────────────────────────────
@@ -3390,6 +3537,73 @@ function renderEvents() {
     : 'El historial de eventos está desactivado ([registro] eventos en config.ini): solo se ve lo guardado antes.')
     + (d.eventos.length >= EVENTS_LIMIT ? ` Solo se muestran los ${EVENTS_LIMIT} más recientes.` : '');
   q('events-list').innerHTML = eventsHtml(rows) || `<p class="dim">${onlyBad ? 'Ningún problema registrado.' : 'Sin eventos todavía.'}</p>`;
+}
+
+// ── Avisos ─────────────────────────────────────────────────────────────────
+// Lo enviado por Telegram (/api/avisos), lo más reciente arriba. Se filtra en el navegador.
+const ALERTS_REFRESH_MS = 5000;
+const ALERTS_LIMIT = 1000;
+const alertsState = { data: null, timer: null, html: null };
+
+function openAlerts() {
+  closeAlerts();
+  alertsState.timer = setInterval(loadAlerts, ALERTS_REFRESH_MS);
+  return loadAlerts();
+}
+
+function closeAlerts() {
+  clearInterval(alertsState.timer);
+  alertsState.timer = null;
+}
+
+async function loadAlerts() {
+  try {
+    const res = await fetch(`/api/avisos?limite=${ALERTS_LIMIT}`);
+    if (!res.ok) throw new Error(await apiError(res));
+    alertsState.data = await res.json();
+    fillAlertCategories();
+    renderAlerts();
+  } catch (err) {
+    // Con datos en pantalla, un fallo puntual no los borra.
+    if (!alertsState.data) q('alerts-output').innerHTML = `<span style="color:var(--red)">Error: ${esc(err.message)}</span>`;
+  }
+}
+
+function fillAlertCategories() {
+  const sel = q('alerts-category'), current = sel.value;
+  const names = [...new Set(alertsState.data.avisos.map(a => a.categoria))].sort();
+  if (current && !names.includes(current)) names.push(current);
+  sel.innerHTML = '<option value="">Todas</option>' + names.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+  sel.value = current;
+}
+
+function alertHtml(a) {
+  const failed = a.entregados < a.destinatarios;
+  const note = !failed ? '' : a.entregados
+    ? `Solo llegó a ${a.entregados} de ${a.destinatarios} destinatarios` : 'No se pudo entregar por Telegram';
+  const time = new Date(a.momento * 1000).toLocaleString('es', { dateStyle: 'short', timeStyle: 'medium' });
+  return `<div class="feed-line alert-line"><span class="feed-time">${esc(time)}</span>` +
+    `<span class="alert-cat">${esc(a.categoria)}</span>` +
+    `<span class="feed-text">${esc(a.texto)}${note ? `\n<span class="ev-bad">${note}</span>` : ''}</span></div>`;
+}
+
+function renderAlerts() {
+  const d = alertsState.data;
+  if (!d) return;
+  const category = q('alerts-category').value, text = q('alerts-filter').value.trim().toLowerCase();
+  const rows = d.avisos.filter(a => (!category || a.categoria === category) && (!text || a.texto.toLowerCase().includes(text)));
+  const keep = d.retencion_dias > 0 ? `Se guardan ${d.retencion_dias} días.` : 'Se guardan sin límite de tiempo.';
+  q('alerts-hint').textContent = (d.activo
+    ? `Los mismos avisos que llegan a Telegram. ${keep}`
+    : 'Telegram no está activo: solo se ve lo enviado antes. Se configura en Ajustes › Avisos.')
+    + (d.avisos.length >= ALERTS_LIMIT ? ` Solo se muestran los ${ALERTS_LIMIT} más recientes.` : '');
+  q('alerts-count').textContent = plural(rows.length, 'aviso', 'avisos');
+  const html = rows.map(alertHtml).join('')
+    || `<span class="dim">${d.avisos.length ? 'Ningún aviso coincide con el filtro.' : 'Sin avisos todavía.'}</span>`;
+  // Sin cambios no se repinta: se perdería el texto seleccionado.
+  if (html === alertsState.html) return;
+  alertsState.html = html;
+  q('alerts-output').innerHTML = html;
 }
 
 // ── Registros ──────────────────────────────────────────────────────────────

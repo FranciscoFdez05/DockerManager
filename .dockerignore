@@ -2,6 +2,10 @@
 __pycache__
 *.pyc
 .env
+.env.*
+*.key
+*.pem
+*.db
 venv
 *.egg-info
 README.md
@@ -15,4 +19,6 @@ tests
 backups
 Caddyfile
 docker-puertos.sh
+docker-imagen.sh
+.github
 docker-up.sh

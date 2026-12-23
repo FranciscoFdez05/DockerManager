@@ -26,6 +26,11 @@
 # (usuario y contraseña) viven en el volumen dockermanager-data y esta
 # actualización no los toca.
 #
+# Se pasa a la última release publicada (etiqueta vX.Y.Z) y se descarga su
+# imagen ya construida; si no se puede, se construye aquí (docker-imagen.sh). Un
+# repositorio sin releases sigue la rama con git pull. Sin clon (instalado desde
+# el .tar.gz) se descarga el .tar.gz nuevo, conservando config.ini.
+#
 # No necesita python en el host: solo sh, sed, awk, git y docker.
 #
 # Uso: ./docker-update.sh [--sin-pull]
@@ -65,9 +70,15 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 
 SERVICIO="dockermanager"
+. ./docker-puertos.sh
+# Un clon anterior a la 1.9.0 no lo tiene hasta que se descarga.
 IMAGEN="dockermanager"
+if [ -f docker-imagen.sh ]; then
+    . ./docker-imagen.sh
+    IMAGEN=$(imagen_del_compose)
+fi
 ESPERA_SALUD=60   # segundos que se le dan a la versión nueva para responder
-ESPERA_DESCARGA=180   # segundos que se le dan al git pull lanzado desde la web
+ESPERA_DESCARGA=180   # segundos que se le dan a la descarga de git lanzada desde la web
 
 version_del_codigo() {
     sed -n 's/^__version__ = "\(.*\)"/\1/p' version.py 2>/dev/null | head -n 1
@@ -78,7 +89,7 @@ version_del_codigo() {
 # por «anterior» la que no arrancó y no habría a dónde volver.
 version_en_marcha() {
     docker inspect -f '{{.Config.Image}}' "$SERVICIO" 2>/dev/null \
-        | sed -n "s/^${IMAGEN}:\([0-9][0-9.]*\)\$/\1/p"
+        | sed -n "s|^${IMAGEN}:\([0-9][0-9.]*\)\$|\1|p"
 }
 
 aviso()  { printf '\n\033[33m%s\033[0m\n' "$*"; }
@@ -150,11 +161,78 @@ echo "Versión instalada: $VERSION_ANTERIOR"
 # git no tiene tiempo límite: si la red se corta a mitad, espera sin fin y la web
 # se queda en este paso. Solo se limita lo que lanza el vigilante; a mano se ve y
 # se corta con Ctrl+C, que bajo timeout no llegaría a git.
-descargar() {
+con_limite() {
     if [ -n "$DM_PROGRESO" ] && command -v timeout >/dev/null 2>&1; then
-        timeout -k 10 "$ESPERA_DESCARGA" git pull --ff-only
+        timeout -k 10 "$ESPERA_DESCARGA" "$@"
     else
-        git pull --ff-only
+        "$@"
+    fi
+}
+
+# Deja en ETIQUETA la última release (vX.Y.Z), o vacía si no hay ninguna. La
+# release y no la etiqueta más alta de git: la etiqueta existe desde antes de
+# pasar los tests. releases/latest redirige a la página de la última estable. Sin
+# curl en el host se pregunta con el python del contenedor en marcha.
+buscar_release() {
+    ETIQUETA=""
+    final=$(bajar "$URL_REPO/releases/latest") || return $?
+    case "$final" in
+        */releases/tag/*)
+            ETIQUETA=$(printf '%s\n' "$final" | sed -n 's#.*/releases/tag/\(v[0-9][0-9.]*\)$#\1#p')
+            [ -n "$ETIQUETA" ] || { echo "La última release no tiene una etiqueta vX.Y.Z: $final" >&2; return 1; } ;;
+    esac
+}
+
+# Descarga $1 en el fichero $2 (o en ninguno) y escribe la URL final.
+bajar() {
+    if command -v curl >/dev/null 2>&1; then
+        con_limite curl -fsSL --connect-timeout 20 -o "${2:-/dev/null}" -w '%{url_effective}' "$1"
+    else
+        # La URL final sale por stderr: stdout es el contenido.
+        url_final=$(mktemp "${TMPDIR:-/tmp}/dm-url.XXXXXX") || return 1
+        codigo_bajar=0
+        con_limite docker exec "$SERVICIO" python -c "import sys, urllib.request
+r = urllib.request.urlopen(sys.argv[1], timeout=20)
+sys.stdout.buffer.write(r.read())
+sys.stderr.write(r.geturl())" "$1" >"${2:-/dev/null}" 2>"$url_final" || codigo_bajar=$?
+        if [ "$codigo_bajar" -eq 0 ]; then cat "$url_final"; else tail -n 1 "$url_final" >&2; fi
+        rm -f "$url_final"
+        return "$codigo_bajar"
+    fi
+}
+
+# Sin clon: el .tar.gz de la release. Se comprueba antes de copiar nada encima.
+descargar_paquete() {
+    [ -n "$ETIQUETA" ] || { echo "El repositorio no tiene ninguna release." >&2; return 1; }
+    nuevo=$(mktemp -d "$DM_PROYECTO/.paquete.XXXXXX") || return 1
+    codigo_paquete=0
+    bajar "$URL_REPO/releases/download/$ETIQUETA/dockermanager-docker-${ETIQUETA#v}.tar.gz" "$nuevo/p.tar.gz" >/dev/null \
+        || codigo_paquete=$?
+    if [ "$codigo_paquete" -eq 0 ]; then
+        { tar -xzf "$nuevo/p.tar.gz" -C "$nuevo" \
+            && grep -qxF "__version__ = \"${ETIQUETA#v}\"" "$nuevo/dockermanager/version.py" \
+            && [ -f "$nuevo/dockermanager/docker-compose.yml" ] \
+            && { [ ! -f config.ini ] || rm -f "$nuevo/dockermanager/config.ini"; } \
+            && cp docker-compose.yml docker-compose.yml.anterior \
+            && cp -R "$nuevo/dockermanager/." .; } || codigo_paquete=1
+    fi
+    rm -rf "$nuevo"
+    return "$codigo_paquete"
+}
+
+descargar() {
+    repo=$(valor_ini actualizacion repositorio)
+    URL_REPO="https://github.com/${repo:-FranciscoFdez05/DockerManager}"
+    buscar_release || return $?
+    if [ ! -e .git ]; then
+        descargar_paquete
+        return
+    fi
+    con_limite git fetch --tags origin || return $?
+    if [ -n "$ETIQUETA" ]; then
+        git merge --ff-only "refs/tags/$ETIQUETA"
+    else
+        con_limite git pull --ff-only
     fi
 }
 
@@ -166,8 +244,8 @@ if [ "$SIN_PULL" -eq 0 ]; then
     if [ "$codigo_descarga" -ne 0 ]; then
         # 124: timeout lo cortó; 137: además hubo que matarlo.
         case "$codigo_descarga" in
-            124|137) error "La descarga no ha terminado en ${ESPERA_DESCARGA}s. Comprueba la conexión del servidor con GitHub: git ls-remote origin" ;;
-            *) error "No se pudo descargar la versión nueva (git pull, código $codigo_descarga)." ;;
+            124|137) error "La descarga no ha terminado en ${ESPERA_DESCARGA}s. Comprueba la conexión del servidor con GitHub." ;;
+            *) error "No se pudo descargar la versión nueva (código $codigo_descarga)." ;;
         esac
         echo "No se ha tocado el contenedor: sigue en marcha la $VERSION_ANTERIOR." >&2
         exit "$codigo_descarga"
@@ -178,7 +256,7 @@ VERSION_NUEVA=$(version_del_codigo)
 [ -n "$VERSION_NUEVA" ] || VERSION_NUEVA="desconocida"
 
 if [ "$VERSION_NUEVA" = "$VERSION_ANTERIOR" ]; then
-    aviso "Ya estabas en la $VERSION_NUEVA. Se reconstruye igualmente."
+    aviso "Ya estabas en la $VERSION_NUEVA. Se vuelve a instalar igualmente."
 else
     echo "Actualizando: $VERSION_ANTERIOR → $VERSION_NUEVA"
     if [ -f CHANGELOG.md ]; then
@@ -189,9 +267,10 @@ fi
 
 # ── 3. Puertos ────────────────────────────────────────────────────────────────
 # Misma regla que docker-up.sh (Ajustes > HTTPS, luego config.ini), cargada del
-# fichero ya actualizado por el pull. Se resuelve tras construir la imagen: lo
+# fichero ya actualizado por el pull. Se resuelve con la imagen ya lista: lo
 # elegido en la web se lee del volumen con ella.
 . ./docker-puertos.sh
+. ./docker-imagen.sh
 HOST_LAN_IPS=$(ips_de_la_lan)
 export HOST_LAN_IPS
 
@@ -233,10 +312,10 @@ export DOCKERMANAGER_VERSION
 mkdir -p data/actualizacion
 preparar_carpetas
 
-# ── 4. Construir y levantar ───────────────────────────────────────────────────
-paso "Construyendo la imagen $DOCKERMANAGER_VERSION"
-progreso 3 "Construyendo la imagen $DOCKERMANAGER_VERSION"
-docker compose build
+# ── 4. Imagen y arranque ─────────────────────────────────────────────────────
+paso "Preparando la imagen $DOCKERMANAGER_VERSION"
+progreso 3 "Preparando la imagen $DOCKERMANAGER_VERSION"
+preparar_imagen "$DOCKERMANAGER_VERSION"
 resolver_puertos
 echo "Puertos: HTTP ${PORT}, HTTPS ${HTTPS_PORT}."
 
@@ -356,8 +435,7 @@ if [ "$VERSION_ANTERIOR" != "desconocida" ] \
     paso "Levantando de nuevo la $VERSION_ANTERIOR"
     progreso 5 "Volviendo a la $VERSION_ANTERIOR" true
     if DOCKERMANAGER_VERSION="$VERSION_ANTERIOR" docker compose up -d --no-build; then
-        aviso "Se ha vuelto a la $VERSION_ANTERIOR. El código del repositorio SÍ está actualizado:
-para dejarlo también como estaba, ejecuta  git checkout v${VERSION_ANTERIOR}"
+        aviso "Se ha vuelto a la $VERSION_ANTERIOR. Los ficheros de esta carpeta SÍ están actualizados."
     else
         error "La $VERSION_ANTERIOR tampoco ha arrancado del todo. Mira: docker compose ps"
     fi

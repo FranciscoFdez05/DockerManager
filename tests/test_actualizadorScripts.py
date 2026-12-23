@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 
@@ -32,8 +33,9 @@ echo "$*" >> falso/llamadas
 cat data/actualizacion/progreso.json >> falso/progresos 2>/dev/null
 enMarcha=$(cat falso/enMarcha)
 case "$*" in
-    inspect*) echo "dockermanager:$enMarcha" ;;
+    inspect*) echo "${IMAGEN_FALSA:-dockermanager}:$enMarcha" ;;
     "image inspect"*) exit 0 ;;
+    pull*) [ -n "$FALLA_IMAGEN" ] && exit 1 ;;
     "compose up"*)
         [ "$DOCKERMANAGER_VERSION" = "$FALLA_UP" ] && exit 1
         echo "$DOCKERMANAGER_VERSION" > falso/enMarcha ;;
@@ -45,12 +47,27 @@ esac
 exit 0
 """
 
-# CUELGA_PULL: el pull no termina, como con la red cortada a mitad.
-# FALLA_PULL: el pull sale con error.
+# SIN_RELEASES: releases/latest no redirige a ninguna. FALLA_RELEASE: sin respuesta.
+CURL_FALSO = r"""#!/bin/sh
+for url; do :; done
+echo "$url" >> falso/llamadasCurl
+[ -z "$FALLA_RELEASE" ] || exit 22
+case "$url" in
+    */releases/latest) [ -n "$SIN_RELEASES" ] && printf '%s' "${url%/latest}" || printf '%s' "${url%latest}tag/v1.3.0" ;;
+    *.tar.gz)
+        while [ $# -gt 0 ]; do [ "$1" = -o ] && cp falso/paquete.tar.gz "$2"; shift; done ;;
+esac
+"""
+
+# CUELGA_FETCH: la descarga no termina, como con la red cortada a mitad.
+# FALLA_FETCH: la descarga sale con error.
+# CODIGO_CAMBIADO: el código no es el de la etiqueta.
 GIT_FALSO = r"""#!/bin/sh
-[ "$1" = pull ] && [ -n "$CUELGA_PULL" ] && exec sleep 60
-[ "$1" = pull ] && [ -n "$FALLA_PULL" ] && exit 1
-[ "$1" = pull ] && echo '__version__ = "1.3.0"' > version.py
+echo "$*" >> falso/llamadasGit
+[ "$1" = fetch ] && [ -n "$CUELGA_FETCH" ] && exec sleep 60
+[ "$1" = fetch ] && [ -n "$FALLA_FETCH" ] && exit 1
+case "$1" in merge|pull) echo '__version__ = "1.3.0"' > version.py ;; esac
+case "$*" in *" diff "*) [ -z "$CODIGO_CAMBIADO" ] || exit 1 ;; esac
 exit 0
 """
 
@@ -79,10 +96,12 @@ def proyecto(tmp_path: Path) -> Path:
     # Sin permiso de ejecución, como lo deja un git pull que reemplaza el fichero.
     (tmp_path / "docker-update.sh").write_text(guion, encoding="utf-8", newline="\n")
     (tmp_path / "docker-update.sh").chmod(0o644)
-    for fichero in ("docker-puertos.sh", VIGILANTE):
+    for fichero in ("docker-puertos.sh", "docker-imagen.sh", VIGILANTE):
         (tmp_path / fichero).write_text((RAIZ / fichero).read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
     _escribirScript(tmp_path / "falso/docker", DOCKER_FALSO)
     _escribirScript(tmp_path / "falso/git", GIT_FALSO)
+    _escribirScript(tmp_path / "falso/curl", CURL_FALSO)
+    (tmp_path / ".git").mkdir()
     (tmp_path / "falso/socket").touch()
     (tmp_path / "falso/enMarcha").write_text("1.2.0\n", encoding="utf-8")
     (tmp_path / "version.py").write_text('__version__ = "1.2.0"\n', encoding="utf-8")
@@ -166,7 +185,7 @@ def testUpFallidoVuelveAtrasYNoSeDaPorBueno(proyecto):
 @pytest.mark.skipif(shutil.which("timeout") is None, reason="hace falta timeout (coreutils)")
 def testDescargaColgadaSeCortaYSePuedeReintentar(proyecto):
     inicio = time.monotonic()
-    _pasada(proyecto, CUELGA_PULL="1")
+    _pasada(proyecto, CUELGA_FETCH="1")
     assert time.monotonic() - inicio < 45
     estado = _estado(proyecto)
     assert estado["estado"] == "fallo"
@@ -179,11 +198,155 @@ def testDescargaColgadaSeCortaYSePuedeReintentar(proyecto):
 
 
 def testDescargaFallidaNoTocaElContenedor(proyecto):
-    _pasada(proyecto, FALLA_PULL="1")
+    _pasada(proyecto, FALLA_FETCH="1")
     estado = _estado(proyecto)
     assert (estado["estado"], estado["codigo"]) == ("fallo", 1)
     assert "No se pudo descargar" in estado["detalle"]
     assert _enMarcha(proyecto) == "1.2.0"
+
+
+def _llamadas(proyecto: Path, nombre: str = "llamadas") -> list[str]:
+    return (proyecto / "falso" / nombre).read_text(encoding="utf-8").splitlines()
+
+
+def testPasaALaUltimaReleaseYDescargaSuImagen(proyecto):
+    _pasada(proyecto)
+    assert "merge --ff-only refs/tags/v1.3.0" in _llamadas(proyecto, "llamadasGit")
+    llamadas = _llamadas(proyecto)
+    assert "pull ghcr.io/franciscofdez05/dockermanager:1.3.0" in llamadas
+    assert "tag ghcr.io/franciscofdez05/dockermanager:1.3.0 dockermanager:1.3.0" in llamadas
+    assert "compose build" not in llamadas
+
+
+def testLaImagenSaleDelRepositorioDeConfigIni(proyecto):
+    with (proyecto / "config.ini").open("a", encoding="utf-8") as f:
+        f.write("[actualizacion]\nrepositorio = Otro/MiFork\n")
+    _pasada(proyecto)
+    assert "pull ghcr.io/otro/mifork:1.3.0" in _llamadas(proyecto)
+
+
+@pytest.mark.parametrize("fallo", ["FALLA_IMAGEN", "CODIGO_CAMBIADO"])
+def testSinImagenPublicadaSeConstruye(proyecto, fallo):
+    _pasada(proyecto, **{fallo: "1"})
+    assert _estado(proyecto)["estado"] == "ok"
+    assert _enMarcha(proyecto) == "1.3.0"
+    llamadas = _llamadas(proyecto)
+    assert "compose build" in llamadas
+    assert any(ll.startswith("pull ") for ll in llamadas) is (fallo == "FALLA_IMAGEN")
+
+
+def testSinSaberLaUltimaReleaseNoSeTocaNada(proyecto):
+    _pasada(proyecto, FALLA_RELEASE="1")
+    assert _estado(proyecto)["estado"] == "fallo"
+    assert _enMarcha(proyecto) == "1.2.0"
+    assert "compose" not in (proyecto / "falso/llamadas").read_text(encoding="utf-8")
+
+
+IMAGEN_PUBLICADA = "ghcr.io/franciscofdez05/dockermanager"
+
+
+def _empaquetar(destino: Path, version: str) -> Path:
+    # Rutas relativas: en Git Bash, tar toma «C:» por el nombre de otro equipo.
+    subprocess.run(["sh", str(RAIZ / "tools/release/empaquetar.sh").replace(os.sep, "/"), version, IMAGEN_PUBLICADA, "dist"],
+                   cwd=destino, check=True, capture_output=True, timeout=60)
+    return destino / f"dist/dockermanager-docker-{version}.tar.gz"
+
+
+def testElPaqueteLlevaLoNecesarioYNadaMas(tmp_path):
+    with tarfile.open(_empaquetar(tmp_path, "9.9.9")) as paquete:
+        nombres = {m.name.removeprefix("dockermanager/") for m in paquete.getmembers() if m.isfile()}
+        compose = paquete.extractfile("dockermanager/docker-compose.yml").read().decode("utf-8")
+        ejemplo = paquete.extractfile("dockermanager/.env.example").read().decode("utf-8")
+    assert nombres == {
+        ".env.example", "config.ini", "Caddyfile", "CHANGELOG.md", "LICENSE", "LEEME.md", "version.py",
+        "docker-compose.yml", "docker-up.sh", "docker-update.sh", "docker-puertos.sh", "docker-imagen.sh",
+        "tools/actualizador/dockermanager-actualizador.sh", "tools/actualizador/instalar-vigilante.sh"}
+    assert compose.count(IMAGEN_PUBLICADA + ":${DOCKERMANAGER_VERSION:-9.9.9}") == 2
+    assert "build:" not in compose
+    assert all(not linea.split("=", 1)[1] for linea in ejemplo.splitlines() if linea and not linea.startswith("#"))
+
+
+@pytest.fixture
+def instaladoDelPaquete(proyecto) -> Path:
+    """Instalación sin clon, con el .tar.gz de la 1.3.0 publicado."""
+    (proyecto / ".git").rmdir()
+    compose = "    image: " + IMAGEN_PUBLICADA + ":${DOCKERMANAGER_VERSION:-1.2.0}\n"
+    (proyecto / "docker-compose.yml").write_text(compose, encoding="utf-8")
+    nuevo = proyecto / "falso/dockermanager"
+    nuevo.mkdir()
+    (nuevo / "docker-compose.yml").write_text(compose.replace("1.2.0", "1.3.0"), encoding="utf-8")
+    (nuevo / "version.py").write_text('__version__ = "1.3.0"\n', encoding="utf-8", newline="\n")
+    (nuevo / "config.ini").write_text("[server]\nport = 9999\n", encoding="utf-8")
+    with tarfile.open(proyecto / "falso/paquete.tar.gz", "w:gz") as paquete:
+        paquete.add(nuevo, "dockermanager")
+    return proyecto
+
+
+def testSinClonSeActualizaConElPaquete(instaladoDelPaquete):
+    _pasada(instaladoDelPaquete, IMAGEN_FALSA=IMAGEN_PUBLICADA)
+    estado = _estado(instaladoDelPaquete)
+    assert estado["estado"] == "ok", estado["detalle"]
+    assert _enMarcha(instaladoDelPaquete) == "1.3.0"
+    assert "port = 3080" in (instaladoDelPaquete / "config.ini").read_text(encoding="utf-8")
+    assert "1.2.0" in (instaladoDelPaquete / "docker-compose.yml.anterior").read_text(encoding="utf-8")
+    llamadas = _llamadas(instaladoDelPaquete)
+    assert f"pull {IMAGEN_PUBLICADA}:1.3.0" in llamadas and "compose build" not in llamadas
+    assert not list(instaladoDelPaquete.glob(".paquete.*"))
+
+
+def testSinClonTambienVuelveALaAnterior(instaladoDelPaquete):
+    _pasada(instaladoDelPaquete, IMAGEN_FALSA=IMAGEN_PUBLICADA, FALLA_SALUD="1.3.0")
+    assert _estado(instaladoDelPaquete)["estado"] == "fallo"
+    assert _enMarcha(instaladoDelPaquete) == "1.2.0"
+    assert f"image inspect {IMAGEN_PUBLICADA}:1.2.0" in _llamadas(instaladoDelPaquete)
+
+
+def testPaqueteDeOtraVersionNoSeInstala(instaladoDelPaquete):
+    (instaladoDelPaquete / "falso/paquete.tar.gz").write_bytes(b"no es un tar")
+    _pasada(instaladoDelPaquete, IMAGEN_FALSA=IMAGEN_PUBLICADA)
+    assert _estado(instaladoDelPaquete)["estado"] == "fallo"
+    assert "1.2.0" in (instaladoDelPaquete / "version.py").read_text(encoding="utf-8")
+    assert not list(instaladoDelPaquete.glob(".paquete.*"))
+
+
+def testSinReleasesSeSigueLaRama(proyecto):
+    _pasada(proyecto, SIN_RELEASES="1")
+    assert "pull --ff-only" in _llamadas(proyecto, "llamadasGit")
+    assert _enMarcha(proyecto) == "1.3.0"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="hace falta git")
+def testSoloSeDescargaLaImagenSiElCodigoEsElDeLaRelease(tmp_path):
+    """Con git de verdad: qué cambios obligan a construir y cuáles no."""
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.autocrlf=false",
+                        "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+                       cwd=tmp_path, check=True, capture_output=True)
+
+    def esLaRelease(version: str = "1.0.0") -> bool:
+        orden = f". ./docker-imagen.sh; codigo_de_la_release {version}"
+        return subprocess.run(["sh", "-c", orden], cwd=tmp_path, timeout=30).returncode == 0
+
+    (tmp_path / "docker-imagen.sh").write_text((RAIZ / "docker-imagen.sh").read_text(encoding="utf-8"),
+                                               encoding="utf-8", newline="\n")
+    assert not esLaRelease()  # sin repositorio: un .zip descargado
+    (tmp_path / "static").mkdir()
+    for nombre in ("Dockerfile", ".dockerignore", "requirements.txt", "main.py", "config.ini", "static/app.js"):
+        (tmp_path / nombre).write_text("a\n", encoding="utf-8", newline="\n")
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "x")
+    git("tag", "-a", "v1.0.0", "-m", "x")
+    assert esLaRelease() and not esLaRelease("2.0.0")
+
+    (tmp_path / "config.ini").write_text("otro puerto\n", encoding="utf-8")
+    assert esLaRelease()
+    for nombre in ("main.py", "static/app.js"):
+        (tmp_path / nombre).write_text("cambiado\n", encoding="utf-8", newline="\n")
+        assert not esLaRelease(), nombre
+        git("checkout", "--", nombre)
+    (tmp_path / "static/nuevo.js").write_text("b\n", encoding="utf-8")
+    assert not esLaRelease()
 
 
 def testElServicioDePermisosPuedeEntrarEnCarpetasPrivadas():

@@ -1,6 +1,6 @@
 """Registro de actividad en SQLite: quién se conecta a cada contenedor y quién usa el panel.
 
-Cuatro tablas en ``DATA_DIR/registro.db``:
+Cinco tablas en ``DATA_DIR/registro.db``:
 
   - ``conexiones``: conexiones TCP vistas en cada contenedor (y en el propio
     servidor), agregadas por (contenedor, IP, puerto, dirección). Guarda la
@@ -12,6 +12,7 @@ Cuatro tablas en ``DATA_DIR/registro.db``:
     DELETE...) y por cada WebSocket (logs, stats, terminal). Es el histórico
     exacto de quién hizo qué y cuándo.
   - ``eventos``: lo que les pasa a los contenedores (ver eventos.py).
+  - ``avisos``: los avisos enviados por Telegram y si llegaron.
 
 Las peticiones no se escriben en disco en el momento: se acumulan en memoria y
 un hilo las vuelca cada pocos segundos (``volcar``), así el middleware nunca
@@ -31,6 +32,7 @@ from typing import Callable, Iterable
 
 from conexiones import Conexion
 from eventos import Evento
+from telegrama import AvisoEnviado
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +98,16 @@ CREATE TABLE IF NOT EXISTS eventos (
     codigo INTEGER,
     PRIMARY KEY (momentoNs, idContenedor, tipo)
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS avisos (
+    id INTEGER PRIMARY KEY,
+    momento REAL NOT NULL,
+    categoria TEXT NOT NULL,
+    texto TEXT NOT NULL,
+    entregados INTEGER NOT NULL,
+    destinatarios INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idxAvisosMomento ON avisos (momento);
 """
 
 
@@ -319,6 +331,19 @@ class RegistroActividad:
                     "VALUES (?, ?, ?, ?, ?, ?)",
                     (evento.momentoNs, evento.idContenedor, evento.tipo, evento.contenedor, evento.stack, evento.codigo))
 
+    def registrarAviso(self, aviso: AvisoEnviado) -> None:
+        """Guarda un aviso de Telegram con la hora actual.
+
+        Args:
+            aviso: Aviso cuyo envío ya se ha intentado.
+        """
+        with self._cerrojoBd:
+            bd = self._bd()
+            with bd:
+                bd.execute(
+                    "INSERT INTO avisos (momento, categoria, texto, entregados, destinatarios) VALUES (?, ?, ?, ?, ?)",
+                    (self._reloj(), aviso.categoria, aviso.texto, aviso.entregados, aviso.destinatarios))
+
     def purgar(self, dias: int) -> int:
         """Borra lo que lleva más de ``dias`` sin verse. ``dias <= 0`` no borra nada.
 
@@ -338,6 +363,7 @@ class RegistroActividad:
                 borradas += bd.execute("DELETE FROM peticiones WHERE ultimaVez < ?", (limite,)).rowcount
                 borradas += bd.execute("DELETE FROM acciones WHERE momento < ?", (limite,)).rowcount
                 borradas += bd.execute("DELETE FROM eventos WHERE momentoNs < ?", (int(limite * 1e9),)).rowcount
+                borradas += bd.execute("DELETE FROM avisos WHERE momento < ?", (limite,)).rowcount
         if borradas:
             logger.info("Registro de actividad: %d filas de más de %d días borradas", borradas, dias)
         return borradas
@@ -361,9 +387,11 @@ class RegistroActividad:
         with self._cerrojoBd:
             bd = self._bd()
             with bd:
-                borradas = bd.execute(
-                    "DELETE FROM acciones WHERE id <= "
-                    "(SELECT id FROM acciones ORDER BY id DESC LIMIT 1 OFFSET ?)", (maxFilas,)).rowcount
+                borradas = 0
+                for tabla in ("acciones", "avisos"):
+                    borradas += bd.execute(
+                        f"DELETE FROM {tabla} WHERE id <= "
+                        f"(SELECT id FROM {tabla} ORDER BY id DESC LIMIT 1 OFFSET ?)", (maxFilas,)).rowcount
                 borradas += bd.execute(
                     "DELETE FROM eventos WHERE momentoNs < "
                     "(SELECT momentoNs FROM eventos ORDER BY momentoNs DESC LIMIT 1 OFFSET ?)",
@@ -402,6 +430,19 @@ class RegistroActividad:
         return self._consultar(
             "SELECT momentoNs / 1e9 AS momento, contenedor, stack, tipo, codigo "
             f"FROM eventos{where} ORDER BY momentoNs DESC LIMIT ?", valores + [_limite(limite)])
+
+    def consultarAvisos(self, limite: int = 500) -> list[dict]:
+        """Avisos de Telegram, los más recientes primero.
+
+        Args:
+            limite: Máximo de filas (se acota a ``limiteConsultaMaximo``).
+
+        Returns:
+            Filas con ``id``, ``momento``, ``categoria``, ``texto``, ``entregados`` y ``destinatarios``.
+        """
+        return self._consultar(
+            "SELECT id, momento, categoria, texto, entregados, destinatarios "
+            "FROM avisos ORDER BY id DESC LIMIT ?", [_limite(limite)])
 
     def consultarConexiones(self, contenedor: str | None = None, ip: str | None = None,
                             direccion: str | None = None, limite: int = 500) -> list[dict]:

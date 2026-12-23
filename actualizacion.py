@@ -1,9 +1,9 @@
 """Comprobación de versión nueva y petición de actualización.
 
-La comprobación lee `version.py` de la rama configurada en GitHub: lo que va a
-instalar `docker-update.sh` no es una etiqueta ni una release, es lo que traiga
-`git pull --ff-only` de esa rama, así que esa es la versión que responde a «si
-pulso, ¿a qué versión voy?».
+La versión publicada es la última release de GitHub, que es a la que lleva
+`docker-update.sh`. La crea .github/workflows/release.yml cuando su imagen ya se
+puede descargar. Un repositorio sin ninguna release (un fork, por ejemplo) sigue
+la rama configurada: se lee su `version.py`, y `docker-update.sh` hace pull.
 
 Actualizar no lo hace la app. Dentro del contenedor no hay repositorio ni
 compose, y aunque tenga el socket de Docker, `docker-update.sh` recrea el
@@ -54,11 +54,14 @@ ESPERA_MINIMA_FORZADO_SEGUNDOS = 20
 MAX_BYTES = 64 * 1024
 # El CHANGELOG crece con cada versión: tope más holgado, pero tope.
 MAX_BYTES_CHANGELOG = 512 * 1024
+# La release llega en JSON con sus notas y sus ficheros.
+MAX_BYTES_RELEASE = 1024 * 1024
 # Con muchas versiones de salto, la ventana no puede convertirse en un libro.
 MAX_NOVEDADES = 10
 
 _PATRON_SHA = re.compile(r"^[0-9a-f]{40}$")
 _PATRON_VERSION = re.compile(r'^__version__\s*=\s*"(\d+(?:\.\d+)*)"', re.M)
+_PATRON_ETIQUETA = re.compile(r"^v(\d+(?:\.\d+)*)$")
 _PATRON_REPOSITORIO = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _PATRON_RAMA = re.compile(r"^[A-Za-z0-9._/-]+$")
 # «## [1.2.0] - 2026-11-17»; «## [Sin publicar]» no casa a propósito: no es
@@ -113,8 +116,9 @@ def _url(fichero: str = "version.py", ref: str | None = None):
 
     Args:
         fichero: Ruta del fichero dentro del repositorio.
-        ref: SHA del commit. Sin él se usa la rama, que el CDN de GitHub sirve
-            con hasta 5 minutos de retraso (Cache-Control: max-age=300).
+        ref: Etiqueta de la release o SHA del commit. Sin él se usa la rama, que
+            el CDN de GitHub sirve con hasta 5 minutos de retraso
+            (Cache-Control: max-age=300).
 
     Returns:
         La URL, o None si el repositorio o la rama configurados no son válidos.
@@ -124,6 +128,39 @@ def _url(fichero: str = "version.py", ref: str | None = None):
         return None
     repositorio, rama = destino
     return f"https://raw.githubusercontent.com/{repositorio}/{ref or rama}/{fichero}"
+
+
+def _ultima_release() -> tuple:
+    """Etiqueta de la última release estable, consultada a la API de GitHub.
+
+    `releases/latest` ya deja fuera los borradores y las versiones preliminares.
+
+    Returns:
+        Tupla (etiqueta, error). Las dos None: el repositorio no tiene releases.
+        No lanza.
+    """
+    destino = _repositorio_y_rama()
+    if destino is None:
+        return None, "El repositorio o la rama configurados no son válidos"
+    peticion = Request(
+        f"https://api.github.com/repos/{destino[0]}/releases/latest",
+        headers={"User-Agent": f"DockerManager/{__version__}", "Accept": "application/vnd.github+json"},
+    )
+    try:
+        with urlopen(peticion, timeout=cfg_ini.UPDATE_TIMEOUT_SECONDS) as respuesta:
+            datos = json.loads(respuesta.read(MAX_BYTES_RELEASE).decode("utf-8", errors="replace"))
+    except HTTPError as error:
+        if error.code == 404:
+            return None, None
+        return None, f"La API de GitHub respondió {error.code}"
+    except ValueError:
+        return None, "La API de GitHub no devolvió una release válida"
+    except (TimeoutError, URLError, OSError) as error:
+        return None, f"No se pudo conectar con la API de GitHub ({error})"
+    etiqueta = datos.get("tag_name") if isinstance(datos, dict) else None
+    if not isinstance(etiqueta, str) or not _PATRON_ETIQUETA.match(etiqueta):
+        return None, "La última release de GitHub no tiene una etiqueta de versión (vX.Y.Z)"
+    return etiqueta, None
 
 
 def _resolver_commit() -> tuple:
@@ -159,7 +196,7 @@ def _resolver_commit() -> tuple:
 
 
 def _descargar(fichero: str, maxBytes: int) -> tuple:
-    """Descarga un fichero del commit resuelto en la última comprobación o, si no lo hay, de la rama.
+    """Descarga un fichero de la release o el commit de la última comprobación o, si no los hay, de la rama.
 
     Args:
         fichero: Ruta del fichero dentro del repositorio.
@@ -183,8 +220,8 @@ def _descargar(fichero: str, maxBytes: int) -> tuple:
         return None, f"No se pudo conectar con GitHub ({error})"
 
 
-def _consultar_github():
-    """(version, error). No lanza."""
+def _consultar_rama():
+    """(version, error) del version.py de la rama. No lanza."""
     texto, error = _descargar("version.py", MAX_BYTES)
     if error:
         return None, error
@@ -192,6 +229,26 @@ def _consultar_github():
     if not encontrado:
         return None, "La respuesta de GitHub no declara ninguna versión"
     return encontrado.group(1), None
+
+
+def _consultar_github():
+    """(version, error) de lo publicado, y deja en la caché de dónde leer sus notas. No lanza."""
+    etiqueta, error = _ultima_release()
+    if error:
+        # Sin caer a la rama: puede ir por delante de la release, y se
+        # anunciaría una versión que docker-update.sh no instala.
+        return None, error
+    if etiqueta:
+        _cache["ref"] = etiqueta
+        return etiqueta[1:], None
+    # Sin releases manda la rama. version.py y CHANGELOG.md se leen del mismo
+    # commit; si la API no lo da se sigue por la rama: puede llegar con unos
+    # minutos de retraso, pero llega.
+    ref, errorRef = _resolver_commit()
+    if errorRef:
+        logger.warning("Comprobación de versión por la rama, sin commit fijo: %s", errorRef)
+    _cache["ref"] = ref
+    return _consultar_rama()
 
 
 # ── Novedades (CHANGELOG.md publicado) ────────────────────────────────────────
@@ -295,13 +352,6 @@ def version_remota(forzar: bool = False) -> dict:
 
     with _cerrojo:
         if not _vigente(forzar):
-            # version.py y CHANGELOG.md se leen del mismo commit. Si la API falla
-            # (cupo agotado, caída) se sigue por la rama: puede llegar con unos
-            # minutos de retraso, pero llega.
-            ref, errorRef = _resolver_commit()
-            if errorRef:
-                logger.warning("Comprobación de versión por la rama, sin commit fijo: %s", errorRef)
-            _cache["ref"] = ref
             publicada, error = _consultar_github()
             # Con GitHub caído se conserva la última versión conocida: es más
             # útil que un hueco, y el error dice de cuándo es.

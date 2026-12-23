@@ -3,6 +3,21 @@
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 `docker-update.sh` imprime la primera sección al actualizar.
 
+## [1.9.0] - 2026-12-23
+
+### Añadido
+- **Releases en GitHub con la imagen ya construida** (`ghcr.io/franciscofdez05/dockermanager`, para amd64 y ARM de 64 bits). Las publica `.github/workflows/release.yml` al subir la etiqueta `vX.Y.Z`, si pasan los tests y la imagen arranca.
+- **Instalación sin clonar el repositorio**, con el `.tar.gz` de cada release. `docker-update.sh` también la actualiza y conserva `config.ini`.
+- Vista **Inicio**, que es ahora la que se abre al entrar: estado general, lo que requiere atención con su acción al lado, stacks, uso del servidor, contenedores que más CPU y RAM gastan y últimos eventos.
+- **Selección múltiple** en **Contenedores**: casillas por contenedor, por grupo o para todos, y una barra para iniciar, reiniciar o detener lo elegido.
+- Vista **Avisos** con todo lo que se ha avisado por Telegram: hora, categoría, texto y si no se pudo entregar. Se actualiza sola y se puede buscar y filtrar por categoría. Se guarda en `registro.db` desde esta versión, con la misma retención que el resto del registro. No incluye las respuestas a los comandos ni a los botones del bot. Endpoint `GET /api/avisos`.
+
+### Cambiado
+- **Contenedores** filtra por estado con pestañas que llevan su recuento, incluida **Con fallos**, y cada stack lleva el color de su estado. Las tarjetas de resumen pasan a **Inicio**. Al filtrar se ven también las coincidencias de los grupos plegados.
+- **Iniciar** un grupo reanuda sus contenedores pausados, que antes daban error.
+- La versión publicada es la **última release** de GitHub y no lo que haya en `main`. `docker-update.sh` pasa a esa etiqueta. Un repositorio sin releases sigue la rama, como antes.
+- `docker-up.sh` y `docker-update.sh` **descargan la imagen** de la release en vez de construirla en el servidor. Si has cambiado el código o no se puede descargar, la construyen como antes.
+
 ## [1.8.0] - 2026-12-22
 
 ### Añadido

@@ -189,11 +189,18 @@ def test_resolver_commit_con_repositorio_invalido_no_pide_nada(cacheLimpia, monk
     assert actualizacion._resolver_commit()[0] is None
 
 
-def test_version_remota_lee_del_commit_resuelto(cacheLimpia, monkeypatch):
+def _sin_releases(peticion):
+    """404 de releases/latest: lo que responde GitHub si el repositorio no tiene ninguna."""
+    if peticion.full_url.endswith("/releases/latest"):
+        raise actualizacion.HTTPError(peticion.full_url, 404, "Not Found", {}, None)
+
+
+def test_version_remota_sin_releases_lee_del_commit_resuelto(cacheLimpia, monkeypatch):
     urls = []
 
     def urlopenFalso(peticion, timeout):
         urls.append(peticion.full_url)
+        _sin_releases(peticion)
         if "api.github.com" in peticion.full_url:
             return RespuestaFalsa(SHA.encode())
         if peticion.full_url.endswith("version.py"):
@@ -207,11 +214,12 @@ def test_version_remota_lee_del_commit_resuelto(cacheLimpia, monkeypatch):
     assert len([u for u in urls if "raw.githubusercontent.com" in u]) == 2
 
 
-def test_version_remota_sin_api_sigue_por_la_rama(cacheLimpia, monkeypatch):
+def test_version_remota_sin_releases_ni_commit_sigue_por_la_rama(cacheLimpia, monkeypatch):
     urls = []
 
     def urlopenFalso(peticion, timeout):
         urls.append(peticion.full_url)
+        _sin_releases(peticion)
         if "api.github.com" in peticion.full_url:
             raise actualizacion.HTTPError(peticion.full_url, 403, "rate limit", {}, None)
         return RespuestaFalsa(f'__version__ = "{actualizacion.__version__}"\n'.encode())
@@ -220,6 +228,44 @@ def test_version_remota_sin_api_sigue_por_la_rama(cacheLimpia, monkeypatch):
     remota = actualizacion.version_remota(forzar=True)
     assert remota["publicada"] == actualizacion.__version__ and remota["error"] is None
     assert "https://raw.githubusercontent.com/usuario/repo/main/version.py" in urls
+
+
+def test_version_remota_es_la_ultima_release(cacheLimpia, monkeypatch):
+    urls = []
+
+    def urlopenFalso(peticion, timeout):
+        urls.append(peticion.full_url)
+        if "api.github.com" in peticion.full_url:
+            return RespuestaFalsa(b'{"tag_name": "v999.0.0"}')
+        return RespuestaFalsa("## [999.0.0] - 2030-01-01\n### Añadido\n- Nuevo\n".encode())
+
+    monkeypatch.setattr(actualizacion, "urlopen", urlopenFalso)
+    remota = actualizacion.version_remota(forzar=True)
+    assert remota["publicada"] == "999.0.0" and remota["hayNueva"] is True and remota["error"] is None
+    assert remota["novedades"][0]["version"] == "999.0.0"
+    assert urls == ["https://api.github.com/repos/usuario/repo/releases/latest",
+                    "https://raw.githubusercontent.com/usuario/repo/v999.0.0/CHANGELOG.md"]
+
+
+def test_fallo_de_la_api_conserva_la_ultima_conocida_y_no_mira_la_rama(cacheLimpia, monkeypatch):
+    actualizacion._cache.update({"publicada": "999.0.0", "momento": 0})
+    urls = []
+
+    def urlopenFalso(peticion, timeout):
+        urls.append(peticion.full_url)
+        raise actualizacion.HTTPError(peticion.full_url, 403, "rate limit", {}, None)
+
+    monkeypatch.setattr(actualizacion, "urlopen", urlopenFalso)
+    remota = actualizacion.version_remota(forzar=True)
+    assert remota["publicada"] == "999.0.0" and "403" in remota["error"]
+    assert len(urls) == 1
+
+
+@pytest.mark.parametrize("cuerpo", [b"<html>", b"[]", b"{}", b'{"tag_name": "nightly"}', b'{"tag_name": "v1/../2"}'])
+def test_release_con_respuesta_rara_es_un_error(cacheLimpia, monkeypatch, cuerpo):
+    monkeypatch.setattr(actualizacion, "urlopen", lambda peticion, timeout: RespuestaFalsa(cuerpo))
+    etiqueta, error = actualizacion._ultima_release()
+    assert etiqueta is None and error
 
 
 # ── Progreso de la actualización ──────────────────────────────────────────────

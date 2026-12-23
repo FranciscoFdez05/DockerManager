@@ -1,0 +1,66 @@
+# Tests, construcción de la imagen y arranque de verdad. release.yml la reutiliza
+# antes de publicar.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+
+  imagen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Construir y arrancar como en un servidor
+        env:
+          DM_CONSTRUIR: "1"
+        run: sh docker-up.sh
+
+      - name: Responde a través de Caddy y es la versión del código
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' version.py)
+          for _ in $(seq 30); do
+            respuesta=$(curl -fsS -m 5 http://127.0.0.1:3080/api/health 2>/dev/null) && break
+            sleep 2
+          done
+          echo "$respuesta"
+          case "$respuesta" in *"\"version\":\"$version\""*) ;; *) echo "::error::La aplicación no responde"; exit 1 ;; esac
+
+      - name: La imagen no lleva secretos ni datos
+        run: |
+          sobra=$(docker exec dockermanager find /app \( -name '.env*' -o -name .git -o -name '*.key' -o -name '*.pem' \
+            -o -name '*.db' -o -name data -o -name backups -o -name tests \))
+          [ -z "$sobra" ] || { echo "::error::En la imagen sobra: $sobra"; exit 1; }
+
+      - name: El paquete de instalación es válido
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' version.py)
+          sh tools/release/empaquetar.sh "$version" "ghcr.io/${GITHUB_REPOSITORY,,}" "$RUNNER_TEMP/dist"
+          tar -xzf "$RUNNER_TEMP/dist/dockermanager-docker-$version.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/dockermanager"
+          docker compose config --images | tee /dev/stderr | grep -qx "ghcr.io/${GITHUB_REPOSITORY,,}:$version"
+
+      - if: failure()
+        run: docker compose ps -a; docker compose logs --tail 80

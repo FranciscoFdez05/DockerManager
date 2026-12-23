@@ -1632,7 +1632,8 @@ def _construirTelegram(anterior: telegrama.ServicioTelegram | None = None) -> No
                                          _noDetenibleDesdeTelegram)
     comandos = avisos.crearComandos(__version__, _listarContenedoresTelegram, host_stats, menu.lista)
     _telegram = telegrama.construir(config.token, config.idsTexto, config.categoriasTexto, comandos,
-                                    config.timeoutSegundos, menu, avisos.comandosVisibles)
+                                    config.timeoutSegundos, menu, avisos.comandosVisibles,
+                                    lambda aviso: _registro.registrarAviso(aviso))
     if _telegram is None:
         return
     _telegram.iniciar(anterior)
@@ -1926,6 +1927,17 @@ def events_list(contenedor: str | None = None, limite: int = _LIMITE_POR_DEFECTO
         raise HTTPException(500, f"No se pudo leer el historial de eventos: {e}")
     return {"ok": True, "activo": cfg_ini.registroEventos,
             "retencion_dias": cfg_ini.registroRetencionDias, "eventos": filas}
+
+
+@app.get("/api/avisos")
+def alerts_list(limite: int = _LIMITE_POR_DEFECTO) -> dict:
+    """Avisos enviados por Telegram, los más recientes primero, con cuántos destinatarios los recibieron."""
+    try:
+        filas = _registro.consultarAvisos(limite)
+    except sqlite3.Error as e:
+        raise HTTPException(500, f"No se pudo leer el historial de avisos: {e}")
+    return {"ok": True, "activo": _telegram is not None,
+            "retencion_dias": cfg_ini.registroRetencionDias, "avisos": filas}
 
 
 # ── Actividad ─────────────────────────────────────────────────────────────────

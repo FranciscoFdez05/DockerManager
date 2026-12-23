@@ -298,6 +298,39 @@ def test_notificador_no_reintenta_otros_errores():
     assert cliente.enviados == []
 
 
+def test_notificador_guarda_lo_enviado_sin_formato_y_si_llego():
+    historial = []
+    cliente = ClienteFalso(fallos=[telegrama.ErrorTelegram("403 bloqueado", codigo=403)])
+    n = telegrama.Notificador(cliente, frozenset({1, 2}), alEnviar=historial.append)
+    n.notificar("<b>Error en web</b>\n<code>&lt;div&gt; a &amp; b</code>", categoria="logs")
+    n.enviarSiguiente(0)
+    assert historial == [telegrama.AvisoEnviado("logs", "Error en web\n<div> a & b", 1, 2)]
+
+
+def test_un_fallo_del_historial_no_impide_avisar():
+    def roto(aviso):
+        raise OSError("disco lleno")
+
+    cliente = ClienteFalso()
+    n = telegrama.Notificador(cliente, frozenset({1}), alEnviar=roto)
+    n.notificar("hola")
+    assert n.enviarSiguiente(0)
+    assert cliente.enviados == [(1, "hola")]
+
+
+def test_el_servicio_pasa_la_categoria_al_historial():
+    historial = []
+    notificador = telegrama.Notificador(ClienteFalso(), frozenset({1}), alEnviar=historial.append)
+    servicio = telegrama.ServicioTelegram(notificador, None, frozenset({"logs"}))
+    servicio.avisar("logs", "a")
+    servicio.avisar("recursos", "apagada")
+    servicio.enviarPrueba("b")
+    servicio.notificarSiempre("c")
+    while notificador.enviarSiguiente(0):
+        pass
+    assert [(a.categoria, a.texto) for a in historial] == [("logs", "a"), ("prueba", "b"), ("seguridad", "c")]
+
+
 # ── Factory y servicio ────────────────────────────────────────────────────────
 COMANDOS = {"/ayuda": lambda: "ayuda"}
 

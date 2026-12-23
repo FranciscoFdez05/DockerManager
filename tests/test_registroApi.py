@@ -15,6 +15,7 @@ sys.path.insert(0, RAIZ)
 import conexiones  # noqa: E402
 import registro  # noqa: E402
 import seguridad  # noqa: E402
+from telegrama import AvisoEnviado  # noqa: E402
 
 CRUDOS = [{"Id": "a" * 64, "Names": ["/web"], "State": "running"}]
 
@@ -170,3 +171,12 @@ def test_error_de_sqlite_da_500(cliente, main, monkeypatch):
     monkeypatch.setattr(main, "_registro", Roto())
     assert cliente.get("/api/conexiones").status_code == 500
     assert cliente.get("/api/auditoria").status_code == 500
+
+
+def test_avisos_de_telegram(cliente, reg):
+    assert cliente.get("/api/avisos").status_code in (401, 403)
+    configurar(cliente)
+    reg.registrarAviso(AvisoEnviado("logs", "Error en web", 1, 1))
+    datos = cliente.get("/api/avisos").json()
+    assert datos["activo"] is False
+    assert [(a["categoria"], a["texto"]) for a in datos["avisos"]] == [("logs", "Error en web")]

@@ -13,6 +13,7 @@ from starlette.websockets import WebSocketDisconnect
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, RAIZ)
 
+import registro  # noqa: E402
 import seguridad  # noqa: E402
 
 RAW_CONTENEDORES = [
@@ -262,6 +263,8 @@ def telegramWeb(main, cliente, tmp_path, monkeypatch):
     monkeypatch.setattr(main, "_almacenTelegram", configTelegram.AlmacenTelegram(str(tmp_path / "tg.json")))
     monkeypatch.setattr(main, "_telegram", None)
     monkeypatch.setattr(main, "_vigilancia", None)
+    # Los avisos enviados se guardan: que no acaben en el registro.db de DATA_DIR.
+    monkeypatch.setattr(main, "_registro", registro.RegistroActividad(str(tmp_path / "registro.db")))
     configurar(cliente)
     yield enviados
     main._detenerTelegram()

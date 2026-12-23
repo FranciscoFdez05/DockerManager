@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.8.0-blue" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.9.0-blue" alt="Version"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -157,6 +157,18 @@ cd DockerManager
 
 It also writes `DM_UID`, `DM_GID` (your user) and `DOCKER_GID` (group owning `/var/run/docker.sock`) to the `.env`: the container runs as that user, not as root, and a one-shot `dockermanager-permisos` service hands the data volume over to it before the app starts. Keep in mind that access to the Docker socket is still equivalent to root on the host.
 
+### With Docker, without cloning
+
+Download `dockermanager-docker-X.Y.Z.tar.gz` from the [latest release](https://github.com/FranciscoFdez05/DockerManager/releases/latest) and, on the server:
+
+```bash
+tar -xzf dockermanager-docker-*.tar.gz
+cd dockermanager
+./docker-up.sh
+```
+
+It holds only the Compose file, the configuration and the scripts; the app comes in the `ghcr.io` image. `./docker-update.sh` updates it too: it keeps `config.ini`, `.env` and your data, and saves the previous Compose file as `docker-compose.yml.anterior`.
+
 ### Native install (Ubuntu + systemd)
 
 ```bash
@@ -279,14 +291,16 @@ Caddy runs as root inside its container, like in the other two projects. The off
 ./docker-update.sh
 ```
 
-**From the web UI** — click the version badge in the header (`v1.8.0`) to open the update
-dropdown: installed vs. latest published version (read from `version.py` on the GitHub
-branch), **Check versions** and **Update now**. A dot appears on the badge when a new version
-is out. Both buttons open the update window, with both versions and the release notes of
-every version in between, read from `CHANGELOG.md` on the same branch. Both files are read
-from the branch's latest commit, resolved through the GitHub API, so **Check versions** sees a
-new release right after it is pushed instead of up to 5 minutes later (GitHub's raw CDN cache).
-If the API is unavailable it falls back to the branch URL. The app cannot rebuild its own container without killing itself mid-update, so the
+The script moves to the latest [release](https://github.com/FranciscoFdez05/DockerManager/releases)
+(tag `vX.Y.Z`) and downloads its prebuilt image from `ghcr.io`. If you changed the code, or the image
+cannot be downloaded, it builds it on the server instead. A repository without releases (a fork, for
+example) follows its branch.
+
+**From the web UI** — click the version badge in the header (`v1.9.0`) to open the update
+dropdown: installed vs. latest published version (the latest GitHub release), **Check versions**
+and **Update now**. A dot appears on the badge when a new version is out. Both buttons open the
+update window, with both versions and the release notes of every version in between, read from the
+`CHANGELOG.md` of that release. The app cannot replace its own container without killing itself mid-update, so the
 button only leaves a request; a small **watcher** on the host (a systemd timer that checks
 every 30 s) picks it up and runs `docker-update.sh`. Install it once:
 
@@ -295,7 +309,7 @@ sudo ./tools/actualizador/instalar-vigilante.sh
 ```
 
 After confirming, the same window shows each step as the server reports it: request picked up,
-local checks, download, image build, restart and health check, with the time each one took. You
+local checks, download, image, restart and health check, with the time each one took. You
 can close it (the update keeps running on the server) and reopen it with **Ver cómo va** on the
 version badge. When it finishes it offers **Recargar**. If the new version does not start, the script
 goes back to the version that was running, and the window shows the failed step, the script output
@@ -314,6 +328,23 @@ docker compose down
 ./docker-up.sh
 ```
 
+### Publishing a version
+
+1. Set the new number in `version.py` and in the badge of both READMEs, and add its `## [X.Y.Z] - date` section to `CHANGELOG.md`.
+2. Push to `main` and wait for **CI** to go green in **Actions**.
+3. Push the tag, with the `v` in front:
+
+```bash
+git tag v1.9.1
+git push origin v1.9.1
+```
+
+`.github/workflows/release.yml` runs the tests, starts the image, pushes it to `ghcr.io` for amd64 and arm64 and, last, creates the release with the changelog notes and the `.tar.gz`. You can also create the release on the website with that new tag; mark it as a **pre-release** so servers do not see it before its image exists, and the workflow makes it final.
+
+If it fails, there is no release and servers do not update. For a one-off failure, use **Re-run failed jobs**. If you had to change code, the tag must move to the new commit; do that only if the version was never published.
+
+The first time only, check that the package is public (your GitHub profile → **Packages** → `dockermanager` → **Package settings** → **Change visibility**). While it is private, servers cannot download the image and build it themselves.
+
 ## 📋 Usage guide 🕹️
 ---
 
@@ -321,7 +352,8 @@ Open `http://<host-ip>:<port>` from any device on the same network (default port
 
 The side menu picks which view fills the main area. Each view has its own URL (`#/contenedores`, `#/servidor`, `#/actividad`...), so reload, back, bookmarks and opening two views in separate tabs all work. On narrow screens the menu folds behind the header button.
 
-- **Containers** — overview cards and the main table. Buttons per row for start/stop/restart/pause, logs, stats, inspect, live activity and terminal.
+- **Home** (*Inicio*) — the view shown after login: overall status, what needs attention, stacks, host usage, top consumers and latest events.
+- **Containers** — the main table, with status tabs, search and checkboxes to start, restart or stop several at once. Buttons per row for start/stop/restart/pause, logs, stats, inspect, live activity and terminal.
 - **Images / Volumes / Networks** — one view each to list and delete; images can also be pulled.
 - **Proyectos** — edit and deploy your Compose projects.
 - **System** — host and Docker daemon info.
@@ -329,6 +361,7 @@ The side menu picks which view fills the main area. Each view has its own URL (`
 - **Activity / Connections** — what is happening on the server right now, and the history of who connects to what.
 - **Eventos** — history of container starts, stops, crashes (with exit code), out-of-memory kills and health changes. Works without Telegram, and catches up on what happened while the app was down as long as Docker still remembers it.
 - **Registros** — live logs of up to 20 containers, or a whole group, merged by time, with search, errors only, pause and download. On opening it also brings back each container's errors from the last 24 hours. Errors are detected with the same heuristics as **Ver fallos**.
+- **Avisos** — log of every alert sent through Telegram: time, category, text and whether it could not be delivered, with search and a category filter. Kept in `registro.db` with the same retention as the rest. Replies to bot commands and buttons are not included.
 - **Copias** — pick the folders worth keeping from each container (volumes, mounted host folders, or any other path you type) and download them to the machine you are browsing from, or schedule them, and restore scheduled ones. See [Folder backups](#folder-backups).
 - **Cleanup** — previews old unused images/volumes before deleting them, and holds the prune button. The default age is `[limpieza] dias_por_defecto` in `config.ini`.
 - **Settings** — at the bottom of the side menu. Read-only view of the configuration in force (`config.ini` and `.env`), grouped into *Account and security*, *HTTPS*, *Alerts*, *Updates* and *Server and cleanup*, plus the related actions: change password, Telegram test message, check/run update and open the Cleanup view. Values are still changed in `config.ini` / `.env` and applied on restart. The Telegram token is never sent to the browser, not even masked.
@@ -347,6 +380,7 @@ DockerManager/
 ├── docker-compose.yml
 ├── docker-up.sh         # Startup script (.env + ports + compose up)
 ├── docker-puertos.sh    # Port resolution shared by docker-up.sh and docker-update.sh
+├── docker-imagen.sh     # Downloads the release image, or builds it
 ├── Caddyfile            # Caddy boot config (plain HTTP); the app loads the real one
 ├── install.sh           # Native installer (Ubuntu + systemd)
 ├── docker-update.sh    # Update + health check + auto-rollback
@@ -490,6 +524,7 @@ DockerManager/
 |---|---|---|
 | `GET` | `/api/conexiones` | Connections seen per container (`?contenedor=`, `?ip=`, `?direccion=entrante\|saliente`, `?limite=`). `activo`/`motivo` explain whether sampling is running. Each row includes `ambito` (`lan`, `internet` or `docker`). |
 | `GET` | `/api/eventos` | Container events, newest first (`?contenedor=`, `?limite=`) |
+| `GET` | `/api/avisos` | Alerts sent through Telegram, newest first (`?limite=`) |
 | `GET` | `/api/auditoria` | Requests to the panel, aggregated (`peticiones`), and individual actions (`acciones`). Filters: `?ip=`, `?contenedor=`, `?limite=` |
 
 #### Activity
