@@ -5,8 +5,6 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
 ## [2.0.0] - 2026-12-26
 
-Mismos cambios que la 1.10.0, publicada unas horas antes: solo cambia el número de versión.
-
 ### Cambiado
 - En **Copias**, los contenedores del mismo proyecto salen juntos en un bloque, con un botón **Todo el proyecto** que marca todas sus carpetas.
 - El aviso de errores en los logs incluye siempre una línea crítica si la hay, aunque no esté entre las cinco últimas.
@@ -25,11 +23,6 @@ Mismos cambios que la 1.10.0, publicada unas horas antes: solo cambia el número
 
 ### Corregido
 - **Registros** ya no enseña los códigos de color de la terminal como texto suelto (`[32m`).
-
-## [1.10.0] - 2026-12-26
-
-### Cambiado
-- Sus cambios son los de la 2.0.0, que la sustituye.
 
 ## [1.9.0] - 2026-12-23
 
