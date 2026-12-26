@@ -189,3 +189,83 @@ def test_grupo_con_muchas_conexiones_las_ensena_por_partes_y_sin_solaparse():
 def test_grupo_que_ya_no_existe():
     assert evaluarGrupo("layoutStack().nodes.map(n => n.id)", [], focus="g:grp:nada") == ["c:servidor"]
     assert "Sin conexiones" in evaluarGrupo("renderMapStackPanel()", [], focus="g:grp:nada")
+
+
+# ── En vivo ──────────────────────────────────────────────────────────────────
+def abierta(contenedor: str, ip: str, cliente: int = 5000, estado: str = "ESTABLISHED", **cambios: object) -> dict:
+    """Conexión de ``GET /api/actividad/red``."""
+    return {"contenedor": contenedor, "direccion": "entrante", "ip": ip, "puerto": 443, "puertoCliente": cliente,
+            "origen": "", "ambito": "internet", "estado": estado, **cambios}
+
+
+def enVivo(lecturas: list[list[dict]], expresion: str, omitidas: int = 0, **estado: object) -> object:
+    """Aplica las lecturas, separadas 2 s, y evalúa la expresión con el mapa en vivo."""
+    datos = json.dumps([{"aviso": None, "omitidas": omitidas, "conexiones": c, "totales": {"establecidas": len(c)}}
+                        for c in lecturas])
+    return evaluar(f"""map.live = newMapLive();
+        {datos}.forEach((red, i) => applyLiveReading(map.live, red, 100 + i * 2));
+        map.graph = buildMapGraph(liveMapRows(map.live.sockets));
+        {expresion}""", [], **estado)
+
+
+CAMBIOS = "map.live.events.map(e => [e.kind, e.from.label, e.to.label, e.count])"
+
+
+def test_en_vivo_la_primera_lectura_no_son_conexiones_nuevas():
+    assert enVivo([[abierta("web", "8.8.8.8")]], CAMBIOS) == []
+
+
+def test_en_vivo_registra_aperturas_cierres_y_conexiones_breves():
+    una = abierta("web", "8.8.8.8")
+    assert enVivo([[], [una, abierta("web", "8.8.8.8", 5001)]], CAMBIOS) == [["new", "8.8.8.8", "web", 2]]
+    assert enVivo([[una], []], CAMBIOS) == [["end", "8.8.8.8", "web", 1]]
+    # El cierre se cuenta una vez, aunque antes de desaparecer pase por TIME_WAIT.
+    assert enVivo([[una], [{**una, "estado": "TIME_WAIT"}], []], CAMBIOS) == [["end", "8.8.8.8", "web", 1]]
+    assert enVivo([[], [{**una, "estado": "TIME_WAIT"}]], CAMBIOS) == [["short", "8.8.8.8", "web", 1]]
+
+
+def test_en_vivo_entre_contenedores_cuenta_una_vez():
+    extremos = [abierta("db", "172.18.0.2", origen="web", ambito="docker"),
+                abierta("web", "172.18.0.3", origen="db", ambito="docker", direccion="saliente")]
+    assert enVivo([[], extremos], CAMBIOS) == [["new", "web", "db", 1]]
+    assert enVivo([extremos], "map.graph.edges.map(e => e.samples)") == [1]
+
+
+def test_en_vivo_una_lista_recortada_no_inventa_cierres():
+    assert enVivo([[abierta("web", "8.8.8.8")], []], CAMBIOS, omitidas=3) == []
+
+
+def test_en_vivo_una_conexion_cerrada_se_atenua_y_acaba_desapareciendo():
+    una = abierta("web", "8.8.8.8")
+    lineas = "layoutOverview().edges.filter(e => e.cls === 'in').map(e => [e.a.id, e.b.id, e.open])"
+    assert enVivo([[una]], lineas) == [["s:internet", "c:web", 1]]
+    assert enVivo([[una], []], lineas) == [["s:internet", "c:web", 0]]
+    assert enVivo([[una], [], [], [], []], lineas) == []
+
+
+def test_en_vivo_sin_docker_se_conserva_lo_ultimo_leido():
+    resultado = enVivo([[abierta("web", "8.8.8.8")]], """
+        applyLiveReading(map.live, { aviso: 'Docker no responde', conexiones: [] }, 110);
+        [map.live.stale, map.live.status, map.live.sockets.size]""")
+    assert resultado == [True, "Docker no responde", 1]
+
+
+def test_en_vivo_los_nodos_no_cambian_de_sitio_al_abrirse_conexiones():
+    sitios = "layoutOverview().nodes.map(n => [n.id, n.x, n.y]).concat([mapBounds(layoutOverview())])"
+    contenedores = [{"name": n, "status": "running"} for n in ("web", "db", "blog")]
+    muchas = [abierta("web", f"203.0.113.{i}") for i in range(40)]
+    assert enVivo([[]], sitios, containers=contenedores) == enVivo([[], muchas], sitios, containers=contenedores)
+
+
+def test_en_vivo_escapa_nombres_hostiles():
+    malo = "\"><img src=x onerror='alert(1)'>"
+    conexiones = [abierta(malo, "8.8.8.8"), abierta("web", "172.18.0.9", origen=malo, ambito="docker")]
+    html = enVivo([[], conexiones], """(() => {
+      const general = layoutOverview();
+      const salida = [general.nodes.map(mapNodeSvg), general.edges.map(mapEdgeSvg), renderMapOverviewPanel(general)];
+      map.group = 's:internet';
+      salida.push(renderMapOverviewPanel(general));
+      map.group = null; map.focus = 'c:web';
+      return [...salida, layoutFocus().edges.map(mapEdgeSvg), renderMapFocusPanel()].flat().join('');
+    })()""")
+    assert "&quot;&gt;&lt;img" in html and "<img" not in html

@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.9.0-blue" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.10.0-blue" alt="Version"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -29,6 +29,7 @@
 - Start, stop, restart, pause, and resume containers
 - Healthcheck status, uptime, automatic restart count, and status filter
 - One-shot containers that ended successfully (exit code 0 and restart policy `no` or `on-failure`) show as **Finalizado** and do not count as down
+- Stopping or pausing a container is not an error: only non-zero exits (other than a requested stop), out-of-memory kills, restart loops, and failed healthchecks raise a warning
 - Sort by name, CPU, or RAM within the groups, with CPU/RAM totals for each expanded group
 - Create containers via UI: image, name, command, restart policy, ports, environment variables, volumes, and network
 - Real-time log streaming with autoscroll, clear, and download as `.log`
@@ -85,6 +86,7 @@
 ### Connections and audit log
 - **Connections** view with four tabs: **Map** (interactive graph, see below), **By container** (which IPs connect to each container), **By IP** (which containers each IP connects to) and **Panel** (who used DockerManager and what they did)
 - **Map**: the server in the middle with its containers around it and lines between the ones that talk to each other. Click a container to centre it: what it receives is on the left and what it opens on the right, grouped into Internet, LAN and containers. Groups unfold into IPs, and clicking an IP centres it and shows every container it has talked to. The side panel lists ports, dates and samples. The **group** selector shows a single stack: the server in the middle, one node per container of the group and, hanging from each one, all its incoming (green) and outgoing (blue) connections. Wheel to zoom, drag to move, keyboard accessible
+- **Live map**: the **En vivo** button swaps the history for the connections open right now, read every 2 seconds, with the Internet and the LAN as nodes. Dots move towards the side that receives the connection, thickness shows how many there are, new ones flash and closing ones fade. The side panel lists connections as they open and close. **Pantalla completa** (full screen) turns it on by itself; press Escape to leave
 - Every few seconds (15 by default) the app reads the TCP sockets of each running container (`/proc/<pid>/net/tcp` and `tcp6`) and of the host itself (SSH and other non-container services). Each connection is classified as incoming (to a listening port) or outgoing, and IPs that belong to another container are labelled with its name
 - Every request to the panel is logged with its client IP, route, target container and HTTP status, including failed logins and requests rejected for lack of session. Changes (start, stop, delete...), terminals and log streams are also kept one by one with date and duration
 - Stored in SQLite (`registro.db` in the data volume), aggregated so the UI polling does not pile up rows. Anything not seen for 30 days is deleted (IPs are personal data), and each table is capped at 200,000 rows. Requests that never reach a known route (no session, 404) are grouped as `/api/*` so made-up URLs cannot create new rows
@@ -99,6 +101,7 @@
 - Limitations: it relies on `pid: host` and asks for no further privileges, so bytes are known per container and per interface, not per IP, and each connection is attributed to a container, not to a process. A public IPv6 address from your own LAN is shown as Internet. TCP only
 
 ### Telegram notifications (optional)
+- Every alert starts with its severity: 🔴 critical, 🟠 error, 🟡 warning or 🔵 info
 - Alerts about crashed containers (non-zero exit code), OOM kills, `unhealthy` healthchecks and restart loops
 - Security alerts: successful login (with IP), IP lockout, password change and initial setup
 - New version published and update result (ok / failed with the script output)
@@ -296,7 +299,7 @@ The script moves to the latest [release](https://github.com/FranciscoFdez05/Dock
 cannot be downloaded, it builds it on the server instead. A repository without releases (a fork, for
 example) follows its branch.
 
-**From the web UI** — click the version badge in the header (`v1.9.0`) to open the update
+**From the web UI** — click the version badge in the header (`1.10.0`) to open the update
 dropdown: installed vs. latest published version (the latest GitHub release), **Check versions**
 and **Update now**. A dot appears on the badge when a new version is out. Both buttons open the
 update window, with both versions and the release notes of every version in between, read from the
@@ -335,11 +338,19 @@ docker compose down
 3. Push the tag, with the `v` in front:
 
 ```bash
-git tag v1.9.1
-git push origin v1.9.1
+git tag v1.10.1
+git push origin v1.10.1
 ```
 
-`.github/workflows/release.yml` runs the tests, starts the image, pushes it to `ghcr.io` for amd64 and arm64 and, last, creates the release with the changelog notes and the `.tar.gz`. You can also create the release on the website with that new tag; mark it as a **pre-release** so servers do not see it before its image exists, and the workflow makes it final.
+`.github/workflows/release.yml` runs the tests, starts the image, pushes it to `ghcr.io` for amd64 and arm64 and, last, creates the release as a **draft** with the changelog notes, the `.tar.gz` and its `SHA256SUMS`. Servers do not see drafts.
+
+4. Check the draft and publish it from the website, or with:
+
+```bash
+gh release edit v1.10.1 --draft=false --latest
+```
+
+You can also start from the website by creating a **pre-release** with that new tag: the workflow completes it and leaves it as a draft. It never touches a release that is already published.
 
 If it fails, there is no release and servers do not update. For a one-off failure, use **Re-run failed jobs**. If you had to change code, the tag must move to the new commit; do that only if the version was never published.
 
@@ -360,8 +371,8 @@ The side menu picks which view fills the main area. Each view has its own URL (`
 - **Server** — host status: CPU, memory, disk, temperatures and history chart. Running in the container, CPU, load, memory, disk I/O and temperatures are the host's (`/proc` and `/sys` are not isolated per container). Host network traffic and processes are not shown: in bridge mode the container only sees its own. Temperatures need a hardware sensor exposed in `/sys/class/hwmon`; virtual machines usually have none.
 - **Activity / Connections** — what is happening on the server right now, and the history of who connects to what.
 - **Eventos** — history of container starts, stops, crashes (with exit code), out-of-memory kills and health changes. Works without Telegram, and catches up on what happened while the app was down as long as Docker still remembers it.
-- **Registros** — live logs of up to 20 containers, or a whole group, merged by time, with search, errors only, pause and download. On opening it also brings back each container's errors from the last 24 hours. Errors are detected with the same heuristics as **Ver fallos**.
-- **Avisos** — log of every alert sent through Telegram: time, category, text and whether it could not be delivered, with search and a category filter. Kept in `registro.db` with the same retention as the rest. Replies to bot commands and buttons are not included.
+- **Registros** — live logs of up to 20 containers, or a whole group, merged by time, with highlighted search, errors only, pause and download. It follows the end until you scroll up, and remembers your selection in the browser. On opening it also brings back each container's errors from the last 24 hours. Errors are detected with the same heuristics as **Ver fallos**.
+- **Avisos** — log of every alert sent through Telegram: time, severity (critical, error, warning or info), category, text and whether it could not be delivered, with search and filters by category and severity. The severity of log errors is a heuristic based on the level and text of each line. Kept in `registro.db` with the same retention as the rest. Replies to bot commands and buttons are not included.
 - **Copias** — pick the folders worth keeping from each container (volumes, mounted host folders, or any other path you type) and download them to the machine you are browsing from, or schedule them, and restore scheduled ones. See [Folder backups](#folder-backups).
 - **Cleanup** — previews old unused images/volumes before deleting them, and holds the prune button. The default age is `[limpieza] dias_por_defecto` in `config.ini`.
 - **Settings** — at the bottom of the side menu. Read-only view of the configuration in force (`config.ini` and `.env`), grouped into *Account and security*, *HTTPS*, *Alerts*, *Updates* and *Server and cleanup*, plus the related actions: change password, Telegram test message, check/run update and open the Cleanup view. Values are still changed in `config.ini` / `.env` and applied on restart. The Telegram token is never sent to the browser, not even masked.
@@ -449,7 +460,7 @@ DockerManager/
 
 | Method | Route | Description |
 |---|---|---|
-| `GET` | `/api/containers` | List all (`finalizado: true` on finished one-shot containers) |
+| `GET` | `/api/containers` | List all (`finalizado: true` on finished one-shot containers, `error_salida` with the exit code on those that failed) |
 | `POST` | `/api/containers/create` | Create |
 | `POST` | `/api/containers/{id}/start` | Start |
 | `POST` | `/api/containers/{id}/stop` | Stop |

@@ -398,7 +398,9 @@ def certificados(tmp_path_factory):
              cwd=carpeta)
     _openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
              "-keyout", "hoja.key", "-out", "hoja.csr", "-subj", "/CN=nas.lan", cwd=carpeta)
-    (carpeta / "ext.cnf").write_text("subjectAltName=DNS:nas.lan,DNS:localhost,IP:127.0.0.1\n", "utf-8")
+    # Desde Python 3.13 se exige el identificador de la clave de la CA, que Caddy sí pone en los suyos.
+    (carpeta / "ext.cnf").write_text("subjectAltName=DNS:nas.lan,DNS:localhost,IP:127.0.0.1\n"
+                                     "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n", "utf-8")
     _openssl("x509", "-req", "-in", "hoja.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
              "-out", "hoja.crt", "-days", "1", "-extfile", "ext.cnf", cwd=carpeta)
     return carpeta

@@ -105,7 +105,8 @@ CREATE TABLE IF NOT EXISTS avisos (
     categoria TEXT NOT NULL,
     texto TEXT NOT NULL,
     entregados INTEGER NOT NULL,
-    destinatarios INTEGER NOT NULL
+    destinatarios INTEGER NOT NULL,
+    criticidad TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idxAvisosMomento ON avisos (momento);
 """
@@ -188,6 +189,9 @@ class RegistroActividad:
             conexion.execute("PRAGMA journal_mode=WAL")
             conexion.execute("PRAGMA synchronous=NORMAL")
             conexion.executescript(_esquema)
+            # La 1.9.0 creó la tabla sin criticidad.
+            if "criticidad" not in {columna["name"] for columna in conexion.execute("PRAGMA table_info(avisos)")}:
+                conexion.execute("ALTER TABLE avisos ADD COLUMN criticidad TEXT NOT NULL DEFAULT ''")
             self._conexion = conexion
         return self._conexion
 
@@ -341,8 +345,10 @@ class RegistroActividad:
             bd = self._bd()
             with bd:
                 bd.execute(
-                    "INSERT INTO avisos (momento, categoria, texto, entregados, destinatarios) VALUES (?, ?, ?, ?, ?)",
-                    (self._reloj(), aviso.categoria, aviso.texto, aviso.entregados, aviso.destinatarios))
+                    "INSERT INTO avisos (momento, categoria, texto, entregados, destinatarios, criticidad) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (self._reloj(), aviso.categoria, aviso.texto, aviso.entregados, aviso.destinatarios,
+                     aviso.criticidad))
 
     def purgar(self, dias: int) -> int:
         """Borra lo que lleva más de ``dias`` sin verse. ``dias <= 0`` no borra nada.
@@ -438,10 +444,11 @@ class RegistroActividad:
             limite: Máximo de filas (se acota a ``limiteConsultaMaximo``).
 
         Returns:
-            Filas con ``id``, ``momento``, ``categoria``, ``texto``, ``entregados`` y ``destinatarios``.
+            Filas con ``id``, ``momento``, ``categoria``, ``texto``, ``entregados``, ``destinatarios`` y
+            ``criticidad`` (vacía si no se guardó).
         """
         return self._consultar(
-            "SELECT id, momento, categoria, texto, entregados, destinatarios "
+            "SELECT id, momento, categoria, texto, entregados, destinatarios, criticidad "
             "FROM avisos ORDER BY id DESC LIMIT ?", [_limite(limite)])
 
     def consultarConexiones(self, contenedor: str | None = None, ip: str | None = None,

@@ -576,8 +576,9 @@ def _container_info(raw: dict) -> dict:
     labels = raw.get("Labels") or {}
     ports: dict[str, set] = defaultdict(set)
     for p in raw.get("Ports") or []:
+        publicados = ports[f"{p['PrivatePort']}/{p.get('Type', 'tcp')}"]  # vacío: solo interno
         if p.get("PublicPort"):
-            ports[f"{p['PrivatePort']}/{p.get('Type', 'tcp')}"].add(str(p["PublicPort"]))
+            publicados.add(str(p["PublicPort"]))
     names = raw.get("Names") or []
     created = raw.get("Created")
     return {
@@ -596,6 +597,23 @@ def _container_info(raw: dict) -> dict:
     }
 
 
+# Puertos configurados por id. No cambian mientras exista el contenedor, así que
+# basta un inspect por contenedor y no uno en cada refresco.
+_puertosConfigurados: dict[str, dict[str, list[str]]] = {}
+
+
+def _puertos_configurados(client, containerId: str) -> dict[str, list[str]]:
+    """Puertos de un contenedor para el que el listado no trae ninguno (p. ej. parado)."""
+    if containerId not in _puertosConfigurados:
+        try:
+            attrs = client.api.inspect_container(containerId)
+        except docker.errors.APIError as error:
+            logger.debug("No se pudo inspeccionar %s: %s", containerId[:12], error)
+            return {}
+        _puertosConfigurados[containerId] = estadoContenedor.puertosConfigurados(attrs)
+    return _puertosConfigurados[containerId]
+
+
 def _all_container_infos(client, marcarFinalizados: bool = False) -> list[dict]:
     """Resumen de todos los contenedores.
 
@@ -604,22 +622,38 @@ def _all_container_infos(client, marcarFinalizados: bool = False) -> list[dict]:
         marcarFinalizados: Añade ``finalizado: True`` a los de un solo uso ya
             terminados. La política de reinicio no viene en el listado, así que
             cuesta un ``inspect`` por cada contenedor que salió con código 0.
+            Añade también ``error_salida`` con el código a los que terminaron
+            con error; uno detenido a propósito no lo lleva. Y completa
+            ``ports`` con los configurados si el listado no trae ninguno.
     """
     infos = []
-    for raw in client.api.containers(all=True):
+    listado = client.api.containers(all=True)
+    for borrado in set(_puertosConfigurados) - {raw.get("Id") for raw in listado}:
+        _puertosConfigurados.pop(borrado, None)
+    for raw in listado:
         try:
             info = _container_info(raw)
         except (KeyError, TypeError, ValueError):
             continue  # un contenedor corrupto no debe tumbar todo el listado
-        if marcarFinalizados and estadoContenedor.salioBien(raw.get("Status") or "") and _noSeRelanza(client, raw["Id"]):
-            info["finalizado"] = True
+        if marcarFinalizados:
+            info["ports"] = info["ports"] or _puertos_configurados(client, raw["Id"])
+            texto = raw.get("Status") or ""
+            codigo = estadoContenedor.codigoSalida(texto)
+            if estadoContenedor.salioBien(texto):
+                if _cumple(client, raw["Id"], estadoContenedor.noSeRelanza):
+                    info["finalizado"] = True
+            elif codigo is not None and (
+                    codigo not in estadoContenedor.codigosDeParada
+                    or codigo == estadoContenedor.codigoMatado
+                    and _cumple(client, raw["Id"], estadoContenedor.sinMemoria)):
+                info["error_salida"] = codigo
         infos.append(info)
     return infos
 
 
-def _noSeRelanza(client, containerId: str) -> bool:
+def _cumple(client, containerId: str, condicion: Callable[[dict], bool]) -> bool:
     try:
-        return estadoContenedor.noSeRelanza(client.api.inspect_container(containerId))
+        return condicion(client.api.inspect_container(containerId))
     except docker.errors.APIError as error:
         # Lo normal es que lo hayan borrado entre el listado y el inspect.
         logger.debug("No se pudo inspeccionar %s: %s", containerId[:12], error)
@@ -1593,10 +1627,14 @@ _cerrojoTelegram = threading.Lock()
 
 
 def _avisar(categoria: str, texto: str, clave: str | None = None,
-            teclado: telegrama.Teclado | None = None) -> None:
-    """Encola un aviso por Telegram si está activado. Nunca bloquea ni lanza."""
+            teclado: telegrama.Teclado | None = None, criticidad: str = "") -> None:
+    """Encola un aviso por Telegram si está activado. Nunca bloquea ni lanza.
+
+    Sin ``criticidad`` se deduce del texto.
+    """
     if _telegram is not None:
-        _telegram.avisar(categoria, texto, clave, teclado)
+        criticidad = criticidad or avisos.criticidad(telegrama.textoPlano(texto))
+        _telegram.avisar(categoria, texto, clave, teclado, criticidad)
 
 
 def _noDetenibleDesdeTelegram(idContenedor: str, nombre: str) -> bool:
@@ -1690,7 +1728,8 @@ def _reconfigurarTelegram(antes: configTelegram.ConfigTelegram, ip: str) -> None
     global _telegram, _vigilancia
     anterior = _telegram
     if anterior is not None and antes.credenciales() != _configTelegram().credenciales():
-        anterior.notificarSiempre(avisos.textoCambioTelegram(ip), "cambio-telegram")
+        texto = avisos.textoCambioTelegram(ip)
+        anterior.notificarSiempre(texto, "cambio-telegram", avisos.criticidad(telegrama.textoPlano(texto)))
     _detenerTelegram()
     _telegram, _vigilancia = None, None
     _construirTelegram(anterior)
@@ -1931,11 +1970,13 @@ def events_list(contenedor: str | None = None, limite: int = _LIMITE_POR_DEFECTO
 
 @app.get("/api/avisos")
 def alerts_list(limite: int = _LIMITE_POR_DEFECTO) -> dict:
-    """Avisos enviados por Telegram, los más recientes primero, con cuántos destinatarios los recibieron."""
+    """Avisos enviados por Telegram, los más recientes primero, con su criticidad y cuántos destinatarios los recibieron."""
     try:
         filas = _registro.consultarAvisos(limite)
     except sqlite3.Error as e:
         raise HTTPException(500, f"No se pudo leer el historial de avisos: {e}")
+    for fila in filas:
+        fila["criticidad"] = fila["criticidad"] or avisos.criticidad(fila["texto"])
     return {"ok": True, "activo": _telegram is not None,
             "retencion_dias": cfg_ini.registroRetencionDias, "avisos": filas}
 

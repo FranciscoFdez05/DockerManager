@@ -435,3 +435,13 @@ def test_notificarSiempre_ignora_las_categorias():
     servicio = telegrama.construir(TOKEN, "123", "", {"/ayuda": lambda: "ayuda"}, 5)
     assert not servicio.avisar("seguridad", "x")
     assert servicio.notificarSiempre("y")
+
+
+def test_la_criticidad_encabeza_el_mensaje_pero_no_el_historial():
+    historial = []
+    cliente = ClienteFalso()
+    n = telegrama.Notificador(cliente, frozenset({1}), alEnviar=historial.append)
+    n.notificar("<b>Disco</b>", categoria="recursos", criticidad="error")
+    n.enviarSiguiente(0)
+    assert cliente.enviados == [(1, "🟠 Error · <b>Disco</b>")]
+    assert historial == [telegrama.AvisoEnviado("recursos", "Disco", 1, 1, "error")]

@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.9.0-blue" alt="Versión"></a>
+  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.10.0-blue" alt="Versión"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -29,6 +29,7 @@ Interfaz web **autoalojada** para gestionar Docker desde el navegador. Construid
 - Iniciar, detener, reiniciar, pausar y reanudar contenedores
 - Estado del healthcheck, tiempo encendido, reinicios automáticos y filtro por estado
 - Los contenedores de un solo uso que terminaron bien (código 0 y política de reinicio `no` u `on-failure`) salen como **Finalizado** y no cuentan como caídos
+- Detener o pausar un contenedor no es un error: solo avisan los que terminan con un código de error (salvo una parada pedida), se quedan sin memoria, se reinician sin parar o no superan su comprobación de salud
 - Orden por nombre, CPU o RAM dentro de los grupos, con el total de CPU y RAM de cada grupo desplegado
 - Crear contenedores desde la UI: imagen, nombre, comando, política de reinicio, puertos, variables de entorno, volúmenes y red
 - Streaming de logs en tiempo real con desplazamiento automático, limpiar y descargar como `.log`
@@ -84,6 +85,7 @@ Interfaz web **autoalojada** para gestionar Docker desde el navegador. Construid
 ### Conexiones y registro de actividad
 - Vista **Conexiones** con cuatro pestañas: **Mapa** (grafo interactivo, ver abajo), **Por contenedor** (qué IPs se conectan a cada contenedor), **Por IP** (a qué contenedores se conecta cada IP) y **Panel** (quién ha usado DockerManager y qué ha hecho)
 - **Mapa**: el servidor en el centro, sus contenedores alrededor y líneas entre los que se hablan. Al pulsar un contenedor pasa al centro: a la izquierda, lo que recibe; a la derecha, lo que hace, agrupado en Internet, red local y contenedores. Los grupos se despliegan en IPs y, al pulsar una IP, pasa al centro con todos los contenedores con los que ha hablado. El panel lateral detalla puertos, fechas y muestras. El selector de **grupo** enseña un solo stack: el servidor en el centro, un nodo por cada contenedor del grupo y, colgando de cada uno, todas sus conexiones entrantes (verde) y salientes (azul). Zoom con la rueda, arrastrar para mover y manejo con teclado
+- **Mapa en vivo**: el botón **En vivo** cambia el historial por las conexiones abiertas en ese momento, leídas cada 2 segundos, con Internet y la red local como nodos. Los puntos avanzan hacia quien recibe la conexión, el grosor indica cuántas hay, las nuevas destellan y las que se cierran se atenúan. El panel lateral lista las que se abren y se cierran. **Pantalla completa** lo activa solo; se sale con Escape
 - Cada pocos segundos (15 por defecto) la app lee los sockets TCP de cada contenedor en marcha (`/proc/<pid>/net/tcp` y `tcp6`) y los del propio servidor (SSH y demás servicios fuera de contenedores). Cada conexión se clasifica como entrante (a un puerto en escucha) o saliente, y las IPs que son de otro contenedor aparecen con su nombre
 - Cada petición al panel queda registrada con la IP de origen, la ruta, el contenedor afectado y el código HTTP, incluidos los logins fallidos y las peticiones rechazadas por falta de sesión. Los cambios (arrancar, parar, borrar...), las terminales y los logs en vivo se guardan además uno a uno con fecha y duración
 - Se guarda en SQLite (`registro.db` en el volumen de datos), agregado para que el sondeo de la interfaz no acumule filas. Lo que lleva 30 días sin verse se borra (las IPs son datos personales) y cada tabla tiene un tope de 200.000 filas. Las peticiones que no llegan a una ruta conocida (sin sesión, 404) se agrupan como `/api/*`, así que inventar URLs no crea filas nuevas
@@ -98,6 +100,7 @@ Interfaz web **autoalojada** para gestionar Docker desde el navegador. Construid
 - Limitaciones: usa `pid: host` y no pide más privilegios, así que los bytes se conocen por contenedor y por interfaz, no por IP, y cada conexión se asocia a un contenedor, no a un proceso. Una IPv6 pública de tu propia red local aparece como Internet. Solo TCP
 
 ### Avisos por Telegram (opcional)
+- Cada aviso empieza por su criticidad: 🔴 crítico, 🟠 error, 🟡 advertencia o 🔵 info
 - Contenedores caídos (código de salida distinto de 0), muertes por falta de memoria (OOM), healthchecks `unhealthy` y bucles de reinicios
 - Seguridad: login correcto (con IP), IP bloqueada, cambio de contraseña y configuración inicial
 - Versión nueva publicada y resultado de la actualización (correcta o fallida, con la salida del script)
@@ -295,7 +298,7 @@ El script pasa a la última [release](https://github.com/FranciscoFdez05/DockerM
 puede descargar, la construye en el servidor. Un repositorio sin releases (un fork, por ejemplo) sigue
 su rama.
 
-**Desde la web** — pulsa la versión de la cabecera (`v1.9.0`) y se abre el desplegable de
+**Desde la web** — pulsa la versión de la cabecera (`1.10.0`) y se abre el desplegable de
 actualización: versión instalada y última publicada (la última release de GitHub), **Comprobar
 versiones** y **Actualizar ahora**. Si hay versión nueva, la versión lleva un punto ámbar. Los dos
 botones abren la ventana de actualización, con las dos versiones y las novedades de cada versión
@@ -335,11 +338,19 @@ docker compose down
 3. Sube la etiqueta, con la `v` delante:
 
 ```bash
-git tag v1.9.1
-git push origin v1.9.1
+git tag v1.10.1
+git push origin v1.10.1
 ```
 
-`.github/workflows/release.yml` pasa los tests, arranca la imagen, la sube a `ghcr.io` para amd64 y arm64 y, al final, crea la release con las notas del changelog y el `.tar.gz`. También puedes crear la release desde la web con esa etiqueta nueva; márcala como **pre-release** para que los servidores no la vean antes de que exista su imagen, y el workflow la pasa a definitiva.
+`.github/workflows/release.yml` pasa los tests, arranca la imagen, la sube a `ghcr.io` para amd64 y arm64 y, al final, crea la release **en borrador** con las notas del changelog, el `.tar.gz` y su `SHA256SUMS`. Los servidores no ven los borradores.
+
+4. Revisa el borrador y publícalo desde la web o con:
+
+```bash
+gh release edit v1.10.1 --draft=false --latest
+```
+
+También puedes empezar desde la web creando una **pre-release** con esa etiqueta nueva: el workflow la completa y la deja en borrador. Nunca toca una release ya publicada.
 
 Si falla, no hay release y los servidores no se actualizan. Si fue un fallo puntual, usa **Re-run failed jobs**. Si has tenido que cambiar código, hay que mover la etiqueta al commit nuevo; hazlo solo si esa versión nunca se llegó a publicar.
 
@@ -360,8 +371,8 @@ El menú lateral elige qué vista ocupa el contenido principal. Cada vista tiene
 - **Servidor** — estado del host: CPU, memoria, disco, temperaturas y gráfica histórica. Dentro del contenedor, CPU, carga, memoria, E/S de disco y temperaturas son las del host (`/proc` y `/sys` no se aíslan por contenedor). No se muestran el tráfico de red ni los procesos del host: en modo bridge el contenedor solo ve los suyos. Las temperaturas necesitan un sensor expuesto en `/sys/class/hwmon`; las máquinas virtuales no suelen tenerlo.
 - **Actividad / Conexiones** — lo que pasa en el servidor ahora mismo y el historial de quién se conecta a qué.
 - **Eventos** — historial de arranques, paradas, caídas (con su código de salida), faltas de memoria y cambios de salud de los contenedores. Funciona sin Telegram y recupera lo ocurrido con la app parada, si Docker aún lo recuerda.
-- **Registros** — logs en vivo de hasta 20 contenedores, o de un grupo entero, mezclados por hora, con búsqueda, solo errores, pausa y descarga. Al abrirse trae también los errores de las últimas 24 horas de cada contenedor. Los errores se detectan con el mismo criterio que **Ver fallos**.
-- **Avisos** — log de todo lo que se ha avisado por Telegram: hora, categoría, texto y si no se pudo entregar, con búsqueda y filtro por categoría. Se guarda en `registro.db` con la misma retención que el resto. No incluye las respuestas a los comandos ni a los botones del bot.
+- **Registros** — logs en vivo de hasta 20 contenedores, o de un grupo entero, mezclados por hora, con búsqueda resaltada, solo errores, pausa y descarga. Sigue el final hasta que subes a leer y recuerda la selección en el navegador. Al abrirse trae también los errores de las últimas 24 horas de cada contenedor. Los errores se detectan con el mismo criterio que **Ver fallos**.
+- **Avisos** — log de todo lo que se ha avisado por Telegram: hora, criticidad (crítico, error, advertencia o info), categoría, texto y si no se pudo entregar, con búsqueda y filtros por categoría y criticidad. La de los errores en los logs es una heurística según el nivel y el texto de cada línea. Se guarda en `registro.db` con la misma retención que el resto. No incluye las respuestas a los comandos ni a los botones del bot.
 - **Copias** — elige las carpetas importantes de cada contenedor (volúmenes, carpetas del servidor montadas u otra ruta que escribas) y descárgalas en el equipo desde el que usas el panel, o prográmalas y restaura las ya hechas. Ver [Copias de carpetas](#copias-de-carpetas).
 - **Limpieza** — muestra las imágenes y volúmenes viejos sin usar antes de borrarlos, e incluye el botón de prune. La antigüedad por defecto es `[limpieza] dias_por_defecto` en `config.ini`.
 - **Ajustes** — al pie del menú lateral. Vista de solo lectura de la configuración en vigor (`config.ini` y `.env`), agrupada en *Cuenta y seguridad*, *HTTPS*, *Avisos*, *Actualizaciones* y *Servidor y limpieza*, con las acciones relacionadas: cambiar la contraseña, mensaje de prueba de Telegram, comprobar/lanzar la actualización y abrir la vista Limpieza. Los valores se siguen cambiando en `config.ini` / `.env` y se aplican al reiniciar. El token de Telegram nunca llega al navegador, ni enmascarado.
@@ -449,7 +460,7 @@ DockerManager/
 
 | Método | Ruta | Descripción |
 |---|---|---|
-| `GET` | `/api/containers` | Listar todos (`finalizado: true` en los de un solo uso ya terminados) |
+| `GET` | `/api/containers` | Listar todos (`finalizado: true` en los de un solo uso ya terminados, `error_salida` con el código en los que fallaron) |
 | `POST` | `/api/containers/create` | Crear |
 | `POST` | `/api/containers/{id}/start` | Iniciar |
 | `POST` | `/api/containers/{id}/stop` | Detener |

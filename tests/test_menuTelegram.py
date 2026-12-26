@@ -459,7 +459,7 @@ def test_logs_avisa_una_vez_y_acumula_durante_la_espera(vigilancia):
     vigilante, api, momento = vigilancia
     api.texto = b"2026-01-01T00:00:00Z ERROR: <uno>\n2026-01-01T00:00:00Z INFO: bien\n"
     momento[0] = 1060.0
-    (clave, texto, teclado), = vigilante.comprobar()
+    (clave, texto, teclado, _), = vigilante.comprobar()
     assert clave == f"logs:{ID_WEB}" and "1 línea" in texto and "&lt;uno&gt;" in texto and "bien" not in texto
     assert teclado[0][0] == ("Logs", f"+logs:{WEB}")
     momento[0] = 1120.0

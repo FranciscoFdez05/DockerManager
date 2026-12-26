@@ -153,3 +153,23 @@ def test_endpoint_docker_no_puede_leer_los_logs(cliente, docker):  # noqa: F811
     respuesta = cliente.get("/api/containers/web/fallos")
     assert respuesta.status_code == 500
     assert "logging driver" in respuesta.json()["detail"]
+
+
+@pytest.mark.parametrize("lineas,esperada", [
+    (["FATAL: password authentication failed"], "critico"),
+    (["OSError: [Errno 28] No space left on device"], "critico"),
+    (['{"level":60,"msg":"x"}'], "critico"),
+    (['{"level":"error","msg":"dial tcp: connection refused","uri":"/?fatal=timeout"}'], "error"),
+    (['{"level":"error","msg":"cortad...'], "error"),
+    (['GET /fatal HTTP/1.1" 500'], "error"),
+    (["ERROR: connection timed out"], "error"),
+    (["ValueError: x"], "error"),
+    (["getUpdates: <urlopen error [Errno 104] Connection reset by peer>. Reintento en 5 s"], "advertencia"),
+    (["ERROR: sin conexión, retrying"], "advertencia"),
+    (["Traceback (most recent call last):", '  File "fatal.py"', "telegram.error.NetworkError: Bad Gateway"],
+     "advertencia"),
+    (["connection reset", "ValueError: x", "panic: y"], "critico"),
+    ([], "error"),
+])
+def test_criticidad(lineas, esperada):
+    assert fallos.criticidad(lineas) == esperada

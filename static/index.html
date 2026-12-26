@@ -193,8 +193,30 @@
           <div class="home-grid">
             <section class="srv-panel home-wide"><h3>Stacks</h3><div id="home-stacks" class="home-stacks"></div></section>
             <section class="srv-panel"><h3>Servidor <a class="btn-link" href="#/servidor">Ver detalle</a></h3><div id="home-host"></div></section>
-            <section class="srv-panel"><h3>Mayor uso de CPU</h3><div id="home-cpu" class="home-top"></div></section>
-            <section class="srv-panel"><h3>Mayor uso de RAM</h3><div id="home-mem" class="home-top"></div></section>
+            <section class="srv-panel">
+              <h3>Mayor uso de CPU
+                <select id="home-cpu-range" class="filter-input filter-select" aria-label="Periodo de la gráfica de CPU" onchange="setHomeRange('cpu', this.value)">
+                  <option value="1">Última hora</option>
+                  <option value="24" selected>Últimas 24 horas</option>
+                  <option value="168">Últimos 7 días</option>
+                </select>
+              </h3>
+              <div id="home-cpu-chart" class="home-chart hidden"><canvas id="home-cpu-canvas" role="img" aria-label="Evolución de la CPU de los contenedores que más usan"></canvas></div>
+              <div id="home-cpu" class="home-top"></div>
+              <p id="home-cpu-note" class="dim hidden"></p>
+            </section>
+            <section class="srv-panel">
+              <h3>Mayor uso de RAM
+                <select id="home-mem-range" class="filter-input filter-select" aria-label="Periodo de la gráfica de RAM" onchange="setHomeRange('mem', this.value)">
+                  <option value="1">Última hora</option>
+                  <option value="24" selected>Últimas 24 horas</option>
+                  <option value="168">Últimos 7 días</option>
+                </select>
+              </h3>
+              <div id="home-mem-chart" class="home-chart hidden"><canvas id="home-mem-canvas" role="img" aria-label="Evolución de la RAM de los contenedores que más usan"></canvas></div>
+              <div id="home-mem" class="home-top"></div>
+              <p id="home-mem-note" class="dim hidden"></p>
+            </section>
             <section class="srv-panel"><h3>Últimos eventos <a class="btn-link" href="#/eventos">Ver todos</a></h3><div id="home-events"></div></section>
           </div>
         </section>
@@ -384,24 +406,44 @@
         </section>
 
         <section id="view-registros" class="view hidden">
-          <div class="cleanup-controls">
-            <select id="feed-group" class="form-input feed-group" aria-label="Grupo de contenedores" onchange="selectFeedGroup(this.value)"></select>
-            <input id="feed-filter" type="search" class="form-input conn-filter" placeholder="Buscar en los registros" aria-label="Buscar en los registros" oninput="renderFeed()" />
-            <label><input id="feed-bad" type="checkbox" onchange="renderFeed()" /> Solo errores</label>
-            <label><input id="feed-scroll" type="checkbox" checked onchange="scrollFeed()" /> Auto-scroll</label>
-            <button id="feed-pause" onclick="toggleFeedPause()">Pausar</button>
-            <button onclick="clearFeed()">Limpiar</button>
-            <button onclick="downloadFeed()">Descargar</button>
+          <div class="logs-layout">
+            <aside class="logs-panel" aria-label="Contenedores">
+              <div class="logs-panel-head">
+                <strong>Contenedores</strong><span id="feed-selected" class="dim"></span>
+                <button id="feed-none" class="btn-xs" onclick="selectFeed([])">Quitar todos</button>
+              </div>
+              <div id="feed-picker" class="logs-picker"></div>
+            </aside>
+            <div class="logs-main">
+              <div class="logs-toolbar">
+                <input id="feed-filter" type="search" class="filter-input" placeholder="Buscar en los registros" aria-label="Buscar en los registros" oninput="renderFeed()" />
+                <div class="segmented" role="group" aria-label="Filtrar líneas">
+                  <button id="feed-all" class="seg active" aria-pressed="true" onclick="setFeedOnlyBad(false)">Todo<span id="feed-n-all">0</span></button>
+                  <button id="feed-bad" class="seg seg-unhealthy" aria-pressed="false" onclick="setFeedOnlyBad(true)">Errores<span id="feed-n-bad">0</span></button>
+                </div>
+                <div class="logs-actions">
+                  <button id="feed-pause" class="btn-icon" onclick="toggleFeedPause()"><svg class="ico" aria-hidden="true"><use href="#i-pause"/></svg>Pausar</button>
+                  <button onclick="clearFeed()">Limpiar</button>
+                  <button class="btn-icon" onclick="downloadFeed()"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Descargar</button>
+                </div>
+              </div>
+              <div class="logs-console">
+                <div id="feed-output" class="log-output logs-output" tabindex="0" role="region" aria-label="Líneas de los registros" onscroll="onFeedScroll()"></div>
+                <button id="feed-jump" class="logs-jump hidden" onclick="followFeed()"></button>
+              </div>
+              <div class="logs-foot"><span id="feed-status" class="status-dot s-other" aria-live="polite"></span><span id="feed-count"></span></div>
+            </div>
           </div>
-          <div id="feed-chips" class="feed-chips" role="group" aria-label="Contenedores"></div>
-          <div class="feed-info"><span id="feed-status" aria-live="polite"></span><span id="feed-count"></span></div>
-          <div id="feed-output" class="log-output feed-output"></div>
         </section>
 
         <section id="view-avisos" class="view hidden">
           <p id="alerts-hint" class="modal-hint"></p>
           <div class="cleanup-controls">
             <label>Categoría <select id="alerts-category" class="form-input" onchange="renderAlerts()"><option value="">Todas</option></select></label>
+            <label>Criticidad <select id="alerts-level" class="form-input" onchange="renderAlerts()">
+              <option value="">Todas</option><option value="critico">Crítico</option><option value="error">Error</option>
+              <option value="advertencia">Advertencia</option><option value="info">Info</option>
+            </select></label>
             <input id="alerts-filter" type="search" class="form-input conn-filter" placeholder="Buscar en los avisos" aria-label="Buscar en los avisos" oninput="renderAlerts()" />
           </div>
           <div class="feed-info"><span></span><span id="alerts-count" aria-live="polite"></span></div>
@@ -436,9 +478,12 @@
                 <button id="map-home" type="button" class="btn-xs" onclick="mapHome()">Vista general</button>
                 <select id="map-stack" class="form-input map-stack" aria-label="Grupo de contenedores" onchange="focusMap(this.value || null)"></select>
                 <strong id="map-where" class="map-where" aria-live="polite"></strong>
+                <span id="map-status" class="map-status"></span>
                 <button type="button" class="btn-xs" aria-label="Alejar" title="Alejar" onclick="zoomMap(1.3)">&minus;</button>
                 <button type="button" class="btn-xs" aria-label="Acercar" title="Acercar" onclick="zoomMap(1 / 1.3)">+</button>
                 <button type="button" class="btn-xs" onclick="fitMap()">Ajustar</button>
+                <button id="map-live" type="button" class="btn-xs map-live" aria-pressed="false" title="Ver las conexiones abiertas ahora" onclick="toggleMapLive()">En vivo</button>
+                <button id="map-full" type="button" class="btn-xs" aria-pressed="false" onclick="setMapFull(!map.full)">Pantalla completa</button>
               </div>
               <svg id="map-svg" class="map-svg" role="group" aria-label="Mapa de conexiones"></svg>
             </div>

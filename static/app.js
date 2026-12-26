@@ -22,7 +22,7 @@ const STATUS_LABELS = {
   restarting: 'Reiniciando', dead: 'Muerto', created: 'Creado', finished: 'Finalizado',
 };
 const STATUS_CLASS = {
-  running: 's-running', exited: 's-exited', dead: 's-exited',
+  running: 's-running', dead: 's-exited',
   paused: 's-paused', restarting: 's-restarting',
 };
 
@@ -88,7 +88,7 @@ const VIEWS = {
   eventos: { title: 'Eventos', desc: 'Qué les ha pasado a los contenedores y cuándo', open: openEvents, close: closeEvents, refresh: loadEvents },
   registros: { title: 'Registros', desc: 'Logs en vivo de varios contenedores a la vez', open: openFeed, close: closeFeed, refresh: openFeed },
   avisos: { title: 'Avisos', desc: 'Todo lo que se ha avisado por Telegram', open: openAlerts, close: closeAlerts, refresh: loadAlerts },
-  conexiones: { title: 'Conexiones', desc: 'Historial de quién se conecta a cada contenedor y al panel', open: openConnections, refresh: loadConnections },
+  conexiones: { title: 'Conexiones', desc: 'Historial de quién se conecta a cada contenedor y al panel', open: openConnections, close: () => closeConnMap(), refresh: loadConnections },
   sistema: { title: 'Sistema', desc: 'Información de Docker y del host', open: openSystemInfo, refresh: openSystemInfo },
   copias: { title: 'Copias', desc: 'Guarda las carpetas importantes de los contenedores: ahora o a una hora fija', open: openCopies, refresh: openCopies },
   limpieza: { title: 'Limpieza', desc: 'Imágenes y volúmenes que no usa ningún contenedor', open: openCleanup, refresh: loadCleanup },
@@ -135,7 +135,7 @@ async function loadVersion() {
     const res = await fetch('/api/health');
     const d = await res.json();
     if (!d.version) return;
-    document.querySelectorAll('[data-app-version]').forEach(el => { el.textContent = `v${d.version}`; });
+    document.querySelectorAll('[data-app-version]').forEach(el => { el.textContent = d.version; });
   } catch (_) {}
 }
 
@@ -1530,7 +1530,7 @@ function checkContainerAlerts(list) {
     const prev = prevContainerStates[c.id];
     // Preparar una copia pausa contenedores a propósito: no es una caída.
     const copying = c.status === 'paused' && copyBusy();
-    if (prev === 'running' && c.status !== 'running' && !c.finalizado && !copying) {
+    if (prev === 'running' && c.status !== 'running' && hasFault(c) && !copying) {
       fireNotif(`Contenedor caído: ${c.name}`, `Estado: ${STATUS_LABELS[c.status] || c.status}`);
     }
   });
@@ -1657,7 +1657,7 @@ function renderSummary() {
     return view ? `<a class="sum-card ${cls}" href="#/${view}">${body}</a>` : `<div class="sum-card ${cls}">${body}</div>`;
   };
   q('summary').innerHTML =
-    card('Contenedores', `${running}<small>/${expected}</small>`, 'corriendo / total' + (finished ? ` · ${plural(finished, 'finalizado', 'finalizados')}` : ''), { cls: running === expected ? '' : 'warn', view: 'contenedores' }) +
+    card('Contenedores', `${running}<small>/${expected}</small>`, 'corriendo / total' + (finished ? ` · ${plural(finished, 'finalizado', 'finalizados')}` : ''), { cls: c.some(hasFault) ? 'warn' : '', view: 'contenedores' }) +
     card('Stacks', new Set(c.map(x => x.project).filter(Boolean)).size, 'proyectos compose', { view: 'contenedores' }) +
     card('Imágenes', data.images.length, '0 sin usar', { view: 'imagenes', unused: unusedImgs }) +
     card('Volúmenes', data.volumes.length, '0 sin usar', { view: 'volumenes', unused: unusedVols }) +
@@ -1747,6 +1747,12 @@ function plural(n, one, many) { return `${n} ${n === 1 ? one : many}`; }
 // en rojo ni cuentan en el total que debería estar en marcha.
 function stateOf(c) { return c.finalizado ? 'finished' : c.status; }
 
+// Estar detenido o pausado no es un error; sí lo es haber terminado con error,
+// reiniciarse sin parar o no superar la comprobación de salud.
+function hasFault(c) {
+  return c.health === 'unhealthy' || c.status === 'dead' || c.status === 'restarting' || c.error_salida != null;
+}
+
 function countStates(list) {
   const finished = list.filter(c => c.finalizado).length;
   return { running: list.filter(c => c.status === 'running').length, expected: list.length - finished, finished };
@@ -1755,18 +1761,16 @@ function countStates(list) {
 function groupStateHtml(items) {
   const { running, expected, finished } = countStates(items);
   const done = finished ? plural(finished, 'finalizado', 'finalizados') : '';
-  const sick = items.filter(c => c.health === 'unhealthy').length;
+  const sick = items.filter(hasFault).length;
   if (!expected) return `<span class="status-dot s-other">${done}</span>`;
-  const cls = running === expected ? 's-running' : running ? 's-paused' : 's-exited';
+  const cls = running ? 's-running' : sick ? 's-exited' : 's-other';
   return `<span class="status-dot ${cls}">${running}/${expected} corriendo</span>${sick ? ` · <span class="ev-bad">${sick} con fallos</span>` : ''}${done && ` · ${done}`}`;
 }
 
-// Color del grupo: rojo si algo falla o está todo parado, ámbar si falta alguno.
+// Color del grupo: rojo si algo falla, gris si está todo parado.
 function groupLevel(items) {
-  const { running, expected } = countStates(items);
-  if (!expected) return 'off';
-  if (!running || items.some(c => c.health === 'unhealthy')) return 'bad';
-  return running < expected ? 'warn' : 'ok';
+  if (items.some(hasFault)) return 'bad';
+  return countStates(items).running ? 'ok' : 'off';
 }
 
 const HEALTH_LABELS = { healthy: 'Sano', starting: 'Comprobando' };
@@ -1783,8 +1787,9 @@ function containerRow(c) {
   const isRunning = c.status === 'running';
   const isPaused = c.status === 'paused';
   const state = stateOf(c);
-  const cls = STATUS_CLASS[state] || 's-other';
-  const label = STATUS_LABELS[state] || state;
+  const failed = c.error_salida != null;
+  const cls = failed ? 's-exited' : STATUS_CLASS[state] || 's-other';
+  const label = failed ? `Error (${c.error_salida})` : STATUS_LABELS[state] || state;
   // Con fallos, el botón ocupa el sitio del texto: en otra línea la fila crecería.
   const health = c.health === 'unhealthy'
     ? `<button class="btn-xs btn-red faults-btn" title="Healthcheck: unhealthy" onclick="openFaults('${c.id}','${esc(c.name)}')">Ver fallos</button>`
@@ -1799,11 +1804,19 @@ function containerRow(c) {
       v.map(p => [`${p}:${k}`, { host: p, container: k.split('/')[0] }])
     )
   ).values()];
+  // Sin puertos publicados se enseñan los internos; con ellos, solo harían ruido
+  // (la imagen de Caddy, por ejemplo, declara cuatro que aquí no se usan).
+  const internalPorts = Object.keys(c.ports || {}).sort((a, b) => parseInt(a) - parseInt(b));
   const ports = portEntries.length
-    ? portEntries.map(p =>
-        `<a class="port-tag port-link" href="http://${location.hostname}:${esc(p.host)}" target="_blank" rel="noopener" title="Abrir puerto ${esc(p.host)}">${esc(p.host)}&#8594;${esc(p.container)}</a>`
+    ? portEntries.map(p => !isRunning
+        ? `<span class="port-tag dim" title="Se publica al iniciar el contenedor">${esc(p.host)}&#8594;${esc(p.container)}</span>`
+        : `<a class="port-tag port-link" href="http://${location.hostname}:${esc(p.host)}" target="_blank" rel="noopener" title="Abrir puerto ${esc(p.host)}">${esc(p.host)}&#8594;${esc(p.container)}</a>`
       ).join('')
-    : '<span class="dim">—</span>';
+    : internalPorts.length
+    ? internalPorts.map(k =>
+        `<span class="port-tag dim" title="Puerto interno ${esc(k)}: no está publicado en el servidor">${esc(k.replace('/tcp', ''))}</span>`
+      ).join('')
+    : '<span class="dim" title="El contenedor no declara ningún puerto">Sin puertos</span>';
 
   // Cada acción va en una ranura fija de la rejilla → columnas alineadas entre filas
   const icon = (slot, cls, glyph, title, onclick) =>
@@ -1995,7 +2008,7 @@ function filterStateOf(c) {
 }
 
 function inState(c, state) {
-  return !state || (state === 'unhealthy' ? c.health === 'unhealthy' : filterStateOf(c) === state);
+  return !state || (state === 'unhealthy' ? hasFault(c) : filterStateOf(c) === state);
 }
 
 function matchesFilter(c) {
@@ -3577,12 +3590,17 @@ function fillAlertCategories() {
   sel.value = current;
 }
 
+// Criticidad que da el servidor: etiqueta y clase de color.
+const ALERT_LEVELS = { critico: ['Crítico', 'crit'], error: ['Error', 'err'], advertencia: ['Advertencia', 'warn'], info: ['Info', 'info'] };
+
 function alertHtml(a) {
+  const [level, cls] = ALERT_LEVELS[a.criticidad] || ALERT_LEVELS.info;
   const failed = a.entregados < a.destinatarios;
   const note = !failed ? '' : a.entregados
     ? `Solo llegó a ${a.entregados} de ${a.destinatarios} destinatarios` : 'No se pudo entregar por Telegram';
   const time = new Date(a.momento * 1000).toLocaleString('es', { dateStyle: 'short', timeStyle: 'medium' });
   return `<div class="feed-line alert-line"><span class="feed-time">${esc(time)}</span>` +
+    `<span class="alert-level ${cls}">${level}</span>` +
     `<span class="alert-cat">${esc(a.categoria)}</span>` +
     `<span class="feed-text">${esc(a.texto)}${note ? `\n<span class="ev-bad">${note}</span>` : ''}</span></div>`;
 }
@@ -3590,8 +3608,9 @@ function alertHtml(a) {
 function renderAlerts() {
   const d = alertsState.data;
   if (!d) return;
-  const category = q('alerts-category').value, text = q('alerts-filter').value.trim().toLowerCase();
-  const rows = d.avisos.filter(a => (!category || a.categoria === category) && (!text || a.texto.toLowerCase().includes(text)));
+  const category = q('alerts-category').value, level = q('alerts-level').value, text = q('alerts-filter').value.trim().toLowerCase();
+  const rows = d.avisos.filter(a => (!category || a.categoria === category) && (!level || a.criticidad === level)
+    && (!text || a.texto.toLowerCase().includes(text)));
   const keep = d.retencion_dias > 0 ? `Se guardan ${d.retencion_dias} días.` : 'Se guardan sin límite de tiempo.';
   q('alerts-hint').textContent = (d.activo
     ? `Los mismos avisos que llegan a Telegram. ${keep}`
@@ -3612,15 +3631,32 @@ function renderAlerts() {
 const FEED_MAX_LINES = 5000;
 const FEED_MAX_CONTAINERS = 20;
 const FEED_COLORS = 8;
-const feed = { ws: null, selected: new Set(), colors: new Map(), lines: [], dropped: 0, paused: false };
+const FEED_KEY = 'dm-registros';
+// Margen para dar por hecho que se está al final de la consola.
+const FEED_BOTTOM_PX = 24;
+const feed = {
+  ws: null, selected: new Set(), restored: false, colors: new Map(), lines: [], dropped: 0,
+  onlyBad: false, paused: false, follow: true, unseen: 0, shown: 0, lastDay: '',
+};
 
 async function openFeed() {
   if (!data.containers.length) await loadContainers();
   if (currentView !== 'registros') return;  // se cambió de sección mientras cargaba
+  if (!feed.restored) {
+    feed.restored = true;
+    feed.selected = new Set(savedFeed());
+  }
   const names = new Set(data.containers.map(c => c.name));
   [...feed.selected].filter(n => !names.has(n)).forEach(n => feed.selected.delete(n));
   paintFeedPicker();
   connectFeed();
+}
+
+function savedFeed() {
+  try {
+    const names = JSON.parse(localStorage.getItem(FEED_KEY));
+    return Array.isArray(names) ? names.slice(0, FEED_MAX_CONTAINERS) : [];
+  } catch (_) { return []; }
 }
 
 function closeFeed() {
@@ -3630,27 +3666,65 @@ function closeFeed() {
   feed.ws = null;
 }
 
-function paintFeedPicker() {
-  const keys = [...new Set(data.containers.map(groupKeyOf))].sort((a, b) => groupTitleOf(a).localeCompare(groupTitleOf(b)));
-  q('feed-group').innerHTML = '<option value="">Elegir un grupo...</option>' +
-    keys.map(k => `<option value="${esc(k)}">${esc(groupTitleOf(k))}</option>`).join('');
-  q('feed-chips').innerHTML = [...data.containers].sort((a, b) => a.name.localeCompare(b.name)).map(c => {
-    const on = feed.selected.has(c.name);
-    return `<button class="feed-chip ${on ? `on feed-c${feedColor(c.name)}` : ''}" aria-pressed="${on}" data-name="${esc(c.name)}" onclick="toggleFeed(this.dataset.name)">${esc(c.name)}</button>`;
+function feedRowHtml(c, child) {
+  const on = feed.selected.has(c.name);
+  const [cls, label] = hasFault(c) ? ['s-exited', 'Con fallos'] : c.status === 'running' ? ['s-running', 'En marcha'] : ['s-other', 'Parado'];
+  return `<label class="logs-row ${child ? 'child' : ''} ${on ? `feed-c${feedColor(c.name)}` : ''} ${c.status === 'running' ? '' : 'off'}">` +
+    `<input type="checkbox" class="sel-box" data-name="${esc(c.name)}" ${on ? 'checked' : ''} onchange="toggleFeed(this.dataset.name)" />` +
+    `<span class="logs-name" title="${esc(c.name)}">${esc(c.name)}</span><span class="logs-bad" data-bad="${esc(c.name)}"></span>` +
+    `<span class="status-dot ${cls}" role="img" aria-label="${label}" title="${label}"></span></label>`;
+}
+
+// Un grupo de un solo contenedor no lleva cabecera: repetiría el nombre.
+function feedPickerHtml(containers) {
+  const groups = new Map();
+  [...containers].sort((a, b) => a.name.localeCompare(b.name)).forEach(c => {
+    const key = groupKeyOf(c);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(c);
+  });
+  return [...groups].sort(([a], [b]) => groupTitleOf(a).localeCompare(groupTitleOf(b))).map(([key, items]) => {
+    if (items.length === 1) return `<div class="logs-group">${feedRowHtml(items[0], false)}</div>`;
+    const title = esc(groupTitleOf(key)), on = items.filter(c => feed.selected.has(c.name)).length;
+    return `<div class="logs-group" role="group" aria-label="${title}"><label class="logs-row group">` +
+      `<input type="checkbox" class="sel-box" data-group="${esc(key)}" ${on === items.length ? 'checked' : ''} ${on && on < items.length ? 'data-partial' : ''} onchange="toggleFeedGroup(this.dataset.group)" />` +
+      `<span class="logs-name" title="${title}">${title}</span><span class="dim">${on ? `${on}/` : ''}${items.length}</span></label>` +
+      `${items.map(c => feedRowHtml(c, true)).join('')}</div>`;
   }).join('');
 }
 
+function paintFeedPicker() {
+  const picker = q('feed-picker');
+  // Al repintar se perdería el foco de quien elige con el teclado.
+  const { name, group } = picker.contains(document.activeElement) ? document.activeElement.dataset : {};
+  picker.innerHTML = feedPickerHtml(data.containers) || '<div class="empty">No hay contenedores.</div>';
+  picker.querySelectorAll('input').forEach(input => {
+    input.indeterminate = 'partial' in input.dataset;
+    if ((name && input.dataset.name === name) || (group && input.dataset.group === group)) input.focus();
+  });
+  q('feed-selected').textContent = feed.selected.size ? plural(feed.selected.size, 'elegido', 'elegidos') : '';
+  q('feed-none').classList.toggle('hidden', !feed.selected.size);
+}
+
+// El color menos usado: no se repite ninguno hasta que hay más contenedores que colores.
 function feedColor(name) {
-  if (!feed.colors.has(name)) feed.colors.set(name, feed.colors.size % FEED_COLORS);
+  if (!feed.colors.has(name)) {
+    const uses = Array(FEED_COLORS).fill(0);
+    feed.colors.forEach(color => uses[color]++);
+    feed.colors.set(name, uses.indexOf(Math.min(...uses)));
+  }
   return feed.colors.get(name);
 }
 
 function selectFeed(names) {
   if (names.length > FEED_MAX_CONTAINERS) {
     toast(`Como mucho ${FEED_MAX_CONTAINERS} contenedores a la vez`, 'error');
+    paintFeedPicker();  // la casilla ya se había marcado
     return;
   }
   feed.selected = new Set(names);
+  [...feed.colors.keys()].filter(n => !feed.selected.has(n)).forEach(n => feed.colors.delete(n));
+  try { localStorage.setItem(FEED_KEY, JSON.stringify(names)); } catch (_) {}
   paintFeedPicker();
   connectFeed();
 }
@@ -3659,101 +3733,212 @@ function toggleFeed(name) {
   selectFeed(feed.selected.has(name) ? [...feed.selected].filter(n => n !== name) : [...feed.selected, name]);
 }
 
-function selectFeedGroup(key) {
-  if (key) selectFeed(data.containers.filter(c => groupKeyOf(c) === key).map(c => c.name));
+// Completa el grupo o, si ya estaba entero, lo quita.
+function toggleFeedGroup(key) {
+  const names = data.containers.filter(c => groupKeyOf(c) === key).map(c => c.name);
+  selectFeed(names.every(n => feed.selected.has(n))
+    ? [...feed.selected].filter(n => !names.includes(n))
+    : [...new Set([...feed.selected, ...names])]);
 }
 
-function setFeedStatus(text) { q('feed-status').textContent = text; }
+function setFeedStatus(text, cls = 's-other') {
+  q('feed-status').textContent = text;
+  q('feed-status').className = `status-dot ${cls}`;
+}
 
 // Al reconectar el servidor vuelve a mandar el final de cada log: se empieza de cero.
 function connectFeed() {
   closeFeed();
-  feed.lines = [];
-  feed.dropped = 0;
-  renderFeed();
-  if (!feed.selected.size) { setFeedStatus(''); return; }
+  feed.follow = true;
+  setFeedPaused(false);
+  const names = [...feed.selected];
+  q('feed-output').classList.toggle('single', names.length === 1);
+  q('feed-output').style.setProperty('--feed-name', `${Math.min(26, Math.max(0, ...names.map(n => n.length)))}ch`);
+  clearFeed();
+  if (!names.length) { setFeedStatus(''); return; }
   setFeedStatus('Conectando...');
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  feed.ws = new WebSocket(`${proto}//${location.host}/ws/registros?contenedores=${encodeURIComponent([...feed.selected].join(','))}`);
-  feed.ws.onopen = () => setFeedStatus('En vivo');
+  feed.ws = new WebSocket(`${proto}//${location.host}/ws/registros?contenedores=${encodeURIComponent(names.join(','))}`);
+  feed.ws.onopen = () => setFeedStatus('En vivo', 's-running');
   feed.ws.onmessage = ({ data: raw }) => addFeedLines(JSON.parse(raw));
-  feed.ws.onclose = () => { feed.ws = null; setFeedStatus('Conexión cerrada: pulsa Actualizar'); };
+  feed.ws.onclose = () => { feed.ws = null; setFeedStatus('Conexión cerrada: pulsa Actualizar', 's-exited'); };
 }
 
+// Sin los códigos de color de terminal, que aquí se verían como texto suelto.
 function feedLine(l) {
   const cut = l.texto.indexOf(' ');
-  return { name: l.contenedor, bad: l.fallo, at: l.texto.slice(0, cut), text: l.texto.slice(cut + 1) };
+  return { name: l.contenedor, bad: l.fallo, at: l.texto.slice(0, cut), text: l.texto.slice(cut + 1).replace(/\x1b\[[0-9;]*m/g, '') };
 }
 
 function addFeedLines({ lineas, omitidas }) {
   feed.dropped += omitidas;
-  const added = lineas.map(feedLine);
-  const last = feed.lines.at(-1)?.at ?? '';
+  const byTime = (a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0);
+  // Los contenedores escriben a la vez: dentro del lote se mezclan.
+  const added = lineas.map(feedLine).sort(byTime);
   // El historial de cada contenedor llega por separado; después, casi siempre en orden.
-  const inOrder = added.every((l, i) => l.at >= (i ? added[i - 1].at : last));
+  const inOrder = !added.length || added[0].at >= (feed.lines.at(-1)?.at ?? '');
   feed.lines.push(...added);
-  if (!inOrder) feed.lines.sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0));
-  const overflow = feed.lines.length > FEED_MAX_LINES;
-  if (overflow) feed.lines.splice(0, feed.lines.length - FEED_MAX_LINES);
-  if (feed.paused) { paintFeedCount(); return; }
-  if (inOrder && !overflow) appendFeed(added); else renderFeed();
+  if (!inOrder) feed.lines.sort(byTime);
+  const removed = feed.lines.splice(0, Math.max(0, feed.lines.length - FEED_MAX_LINES));
+  if (feed.paused || !feed.follow) feed.unseen += added.filter(feedMatches).length;
+  if (feed.paused) paintFeedCount();
+  // Si el lote no cabe entero, lo que sobra puede ser del propio lote.
+  else if (inOrder && added.length < FEED_MAX_LINES) appendFeed(added, removed);
+  else renderFeed();
 }
 
+function feedSearch() { return q('feed-filter').value.trim(); }
+
 function feedMatches(l) {
-  const text = q('feed-filter').value.trim().toLowerCase();
-  return (!q('feed-bad').checked || l.bad) && (!text || l.text.toLowerCase().includes(text) || l.name.toLowerCase().includes(text));
+  const text = feedSearch().toLowerCase();
+  return (!feed.onlyBad || l.bad) && (!text || l.text.toLowerCase().includes(text) || l.name.toLowerCase().includes(text));
 }
+
+// Uno para todas las líneas: crear el formato en cada una tarda más que pintarla.
+const feedTimeFormat = new Intl.DateTimeFormat('es', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const feedDayFormat = new Intl.DateTimeFormat('es', { weekday: 'long', day: 'numeric', month: 'long' });
 
 function feedTime(at) {
   const date = new Date(at);
-  return Number.isNaN(date.getTime()) ? at : date.toLocaleTimeString('es');
+  return Number.isNaN(date.getTime()) ? at : feedTimeFormat.format(date);
 }
 
-function feedLineHtml(l) {
+function feedDay(at) {
+  const date = new Date(at);
+  return Number.isNaN(date.getTime()) ? '' : feedDayFormat.format(date);
+}
+
+// Escapa cada trozo por separado: marcar sobre el HTML ya escapado rompería las entidades.
+function feedMark(text, search) {
+  if (!search) return esc(text);
+  const pattern = new RegExp(`(${search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
+  return text.split(pattern).map((part, i) => (i % 2 ? `<mark>${esc(part)}</mark>` : esc(part))).join('');
+}
+
+function feedLineHtml(l, search = '') {
   return `<div class="feed-line ${l.bad ? 'bad' : ''}"><span class="feed-time" title="${esc(l.at)}">${esc(feedTime(l.at))}</span>` +
-    `<span class="feed-name feed-c${feedColor(l.name)}" title="${esc(l.name)}">${esc(l.name)}</span><span class="feed-text">${esc(l.text)}</span></div>`;
+    `<span class="feed-name feed-c${feedColor(l.name)}" title="${esc(l.name)}">${feedMark(l.name, search)}</span><span class="feed-text">${feedMark(l.text, search)}</span></div>`;
+}
+
+// Las líneas con un separador donde cambia el día. ``lastDay`` es el de la última ya pintada.
+function feedLinesHtml(lines, search = '', lastDay = '') {
+  return lines.map(l => {
+    const day = feedDay(l.at), changed = day && day !== lastDay;
+    if (changed) lastDay = day;
+    return (changed ? `<div class="logs-day"><span>${esc(day)}</span></div>` : '') + feedLineHtml(l, search);
+  }).join('');
 }
 
 function paintFeedCount() {
-  const bad = feed.lines.filter(l => l.bad).length;
-  q('feed-count').textContent = !feed.lines.length ? '' : `${plural(feed.lines.length, 'línea', 'líneas')} · ${bad} de error` +
-    (feed.dropped ? ` · ${feed.dropped} perdidas por ir demasiado rápido` : '');
+  const bad = new Map();
+  let total = 0;
+  feed.lines.filter(l => l.bad).forEach(l => { total++; bad.set(l.name, (bad.get(l.name) || 0) + 1); });
+  q('feed-n-all').textContent = feed.lines.length;
+  q('feed-n-bad').textContent = total;
+  q('feed-picker').querySelectorAll('[data-bad]').forEach(el => {
+    const n = bad.get(el.dataset.bad);
+    el.textContent = n || '';
+    el.title = n ? plural(n, 'línea de error', 'líneas de error') : '';
+  });
+  q('feed-count').textContent = [
+    feedSearch() && feed.lines.length ? plural(feed.shown, 'coincidencia', 'coincidencias') : '',
+    feed.lines.length >= FEED_MAX_LINES ? `solo las últimas ${FEED_MAX_LINES} líneas` : '',
+    feed.dropped ? `${feed.dropped} perdidas por ir demasiado rápido` : '',
+  ].filter(Boolean).join(' · ');
+  paintFeedJump();
+}
+
+function paintFeedJump() {
+  const jump = q('feed-jump');
+  jump.classList.toggle('hidden', !feed.shown && !feed.unseen || (feed.follow && !(feed.paused && feed.unseen)));
+  jump.textContent = `↓ ${feed.unseen ? plural(feed.unseen, 'línea nueva', 'líneas nuevas') : 'Ir al final'}`;
 }
 
 function scrollFeed() {
-  if (q('feed-scroll').checked) q('feed-output').scrollTop = q('feed-output').scrollHeight;
+  if (feed.follow) q('feed-output').scrollTop = q('feed-output').scrollHeight;
 }
 
-function appendFeed(lines) {
-  const out = q('feed-output'), shown = lines.filter(feedMatches);
+// Con otro ancho las líneas ocupan otro alto y el final se mueve.
+window.addEventListener('resize', scrollFeed);
+
+// Subir a leer deja de seguir el final; volver abajo lo retoma.
+function onFeedScroll() {
+  const out = q('feed-output');
+  feed.follow = out.scrollHeight - out.scrollTop - out.clientHeight < FEED_BOTTOM_PX;
+  if (feed.follow && !feed.paused) feed.unseen = 0;
+  paintFeedJump();
+}
+
+function followFeed() {
+  feed.follow = true;
+  if (feed.paused) setFeedPaused(false);
+  feed.unseen = 0;
+  renderFeed();
+}
+
+function appendFeed(added, removed) {
+  const out = q('feed-output'), shown = added.filter(feedMatches);
+  const gone = removed.filter(feedMatches).length;
   if (shown.length) {
     out.querySelector('.empty')?.remove();
-    out.insertAdjacentHTML('beforeend', shown.map(feedLineHtml).join(''));
-    scrollFeed();
+    out.insertAdjacentHTML('beforeend', feedLinesHtml(shown, feedSearch(), feed.lastDay));
+    feed.lastDay = feedDay(shown.at(-1).at) || feed.lastDay;
   }
-  paintFeedCount();
-}
-
-function feedEmptyText() {
-  if (!feed.selected.size) return 'Elige uno o varios contenedores, o un grupo entero.';
-  return feed.lines.length ? 'Ninguna línea coincide con el filtro.' : 'Sin líneas todavía.';
-}
-
-function renderFeed() {
-  q('feed-output').innerHTML = feed.lines.filter(feedMatches).map(feedLineHtml).join('') || `<div class="empty">${feedEmptyText()}</div>`;
+  // Solo se quitan las que salen: repintar miles de líneas en cada lote bloquearía la página.
+  for (let i = 0; i < gone; i++) {
+    const line = out.querySelector('.feed-line');
+    const day = line?.previousElementSibling;
+    // El separador se queda mientras le sigan líneas de su día.
+    if (day && !line.nextElementSibling?.classList.contains('feed-line')) day.remove();
+    line?.remove();
+  }
+  feed.shown += shown.length - gone;
   scrollFeed();
   paintFeedCount();
 }
 
+function feedEmptyText() {
+  if (!feed.selected.size) return 'Marca en la lista los contenedores que quieras seguir, o un grupo entero.';
+  if (!feed.lines.length) return 'Sin líneas todavía.';
+  return feed.onlyBad && !feedSearch() ? 'Ningún error en estas líneas.' : 'Ninguna línea coincide con el filtro.';
+}
+
+function renderFeed() {
+  const lines = feed.lines.filter(feedMatches), out = q('feed-output'), top = out.scrollTop;
+  feed.shown = lines.length;
+  feed.lastDay = lines.length ? feedDay(lines.at(-1).at) : '';
+  out.innerHTML = feedLinesHtml(lines, feedSearch()) || `<div class="empty">${feedEmptyText()}</div>`;
+  if (!feed.follow) out.scrollTop = top;
+  scrollFeed();
+  paintFeedCount();
+}
+
+function setFeedOnlyBad(on) {
+  feed.onlyBad = on;
+  [['feed-all', !on], ['feed-bad', on]].forEach(([id, active]) => {
+    q(id).classList.toggle('active', active);
+    q(id).setAttribute('aria-pressed', active);
+  });
+  renderFeed();
+}
+
+function setFeedPaused(on) {
+  feed.paused = on;
+  q('feed-pause').classList.toggle('paused', on);
+  q('feed-pause').innerHTML = on ? `${svgIcon('play')}Reanudar` : `${svgIcon('pause')}Pausar`;
+}
+
 function toggleFeedPause() {
-  feed.paused = !feed.paused;
-  q('feed-pause').textContent = feed.paused ? 'Reanudar' : 'Pausar';
-  if (!feed.paused) renderFeed();
+  setFeedPaused(!feed.paused);
+  if (feed.paused) return;
+  if (feed.follow) feed.unseen = 0;
+  renderFeed();
 }
 
 function clearFeed() {
   feed.lines = [];
-  feed.dropped = 0;
+  feed.dropped = feed.unseen = 0;
+  feed.follow = true;
   renderFeed();
 }
 
@@ -3807,13 +3992,13 @@ function copyFolderHtml(c, path, folder) {
     `<span class="mono">${esc(path)}</span><span class="dim" title="${esc(info)}">${esc(info)}</span></label>`;
 }
 
-function copyContainerHtml(c) {
+function copyContainerHtml(c, grouped = false) {
   const known = new Set(c.carpetas.map(f => f.ruta));
   const extra = [...(copyState.selected.get(c.nombre) || [])].filter(p => !known.has(p));
   const folders = c.carpetas.map(f => copyFolderHtml(c, f.ruta, f)).join('') + extra.map(p => copyFolderHtml(c, p)).join('');
   const name = esc(c.nombre);
   return `<div class="copy-item" data-search="${esc(`${c.nombre} ${c.proyecto || ''}`.toLowerCase())}">
-    <div class="copy-head"><span class="mono cell-name">${name}</span>${c.proyecto ? `<span class="dim">${esc(c.proyecto)}</span>` : ''}
+    <div class="copy-head"><span class="mono cell-name">${name}</span>${c.proyecto && !grouped ? `<span class="dim">${esc(c.proyecto)}</span>` : ''}
       ${c.carpetas.length > 1 ? `<button class="btn-xs section-action" data-name="${name}" onclick="toggleCopyAll(this.dataset.name)">Todas</button>` : ''}</div>
     ${folders || '<p class="dim copy-none">Sin volúmenes ni carpetas montadas: lo que guarde se pierde al recrearlo.</p>'}
     <form class="copy-add" data-name="${name}" onsubmit="addCopyPath(event)">
@@ -3823,8 +4008,30 @@ function copyContainerHtml(c) {
   </div>`;
 }
 
+// Mismos grupos que en «Contenedores». Primero los de varios contenedores, que
+// ocupan todo el ancho: así los sueltos se reparten las columnas sin dejar huecos.
+function copyGroups(containers) {
+  const groups = new Map();
+  containers.forEach(c => {
+    const key = groupKeyOf({ project: c.proyecto, name: c.nombre });
+    if (!groups.has(key)) groups.set(key, { key, title: c.proyecto || nameToken(c.nombre), items: [] });
+    groups.get(key).items.push(c);
+  });
+  const all = [...groups.values()];
+  return [...all.filter(g => g.items.length > 1), ...all.filter(g => g.items.length === 1)];
+}
+
+function copyGroupHtml(g) {
+  if (g.items.length === 1) return copyContainerHtml(g.items[0]);
+  return `<section class="copy-group">
+    <div class="copy-head"><b>${esc(g.title)}</b><span class="dim">${plural(g.items.length, 'contenedor', 'contenedores')}</span>
+      ${g.items.some(c => c.carpetas.length) ? `<button class="btn-xs section-action" data-key="${esc(g.key)}" onclick="toggleCopyGroup(this.dataset.key)">Todo el proyecto</button>` : ''}</div>
+    <div class="copy-group-items">${g.items.map(c => copyContainerHtml(c, true)).join('')}</div>
+  </section>`;
+}
+
 function renderCopyList() {
-  q('copy-list').innerHTML = copyState.containers.map(copyContainerHtml).join('') || '<p class="dim">No hay contenedores.</p>';
+  q('copy-list').innerHTML = copyGroups(copyState.containers).map(copyGroupHtml).join('') || '<p class="dim">No hay contenedores.</p>';
   filterCopies();
   updateCopyCount();
 }
@@ -3832,6 +4039,7 @@ function renderCopyList() {
 function filterCopies() {
   const text = q('copy-filter').value.trim().toLowerCase();
   document.querySelectorAll('#copy-list .copy-item').forEach(el => el.classList.toggle('hidden', !el.dataset.search.includes(text)));
+  document.querySelectorAll('#copy-list .copy-group').forEach(el => el.classList.toggle('hidden', !el.querySelector('.copy-item:not(.hidden)')));
 }
 
 function toggleCopyPath(input) {
@@ -3840,13 +4048,15 @@ function toggleCopyPath(input) {
   updateCopyCount();
 }
 
-function toggleCopyAll(name) {
-  const paths = copyPaths(name);
-  const all = copyState.containers.find(c => c.nombre === name).carpetas.map(f => f.ruta);
-  const marked = all.every(p => paths.has(p));
-  all.forEach(p => (marked ? paths.delete(p) : paths.add(p)));
+// Marca todas las carpetas de esos contenedores o, si ya lo estaban, las desmarca.
+function toggleCopyFolders(containers) {
+  const all = containers.flatMap(c => c.carpetas.map(f => [copyPaths(c.nombre), f.ruta]));
+  const marked = all.every(([paths, p]) => paths.has(p));
+  all.forEach(([paths, p]) => (marked ? paths.delete(p) : paths.add(p)));
   renderCopyList();
 }
+function toggleCopyAll(name) { toggleCopyFolders(copyState.containers.filter(c => c.nombre === name)); }
+function toggleCopyGroup(key) { toggleCopyFolders(copyGroups(copyState.containers).find(g => g.key === key).items); }
 
 function addCopyPath(event) {
   event.preventDefault();
@@ -4004,6 +4214,7 @@ async function loadConnections() {
 function connDirKey() { return connTab === 'mapa' ? 'mapa' : 'tablas'; }
 
 function setConnTab(tab) {
+  if (tab !== 'mapa') closeConnMap();
   connTab = tab;
   q('conn-dir').value = connDirs[connDirKey()];
   document.querySelectorAll('#view-conexiones .conn-tab').forEach(b => {
@@ -4046,6 +4257,10 @@ function renderConnHint() {
     return a.activo
       ? `Peticiones al panel de DockerManager con la IP de origen. Se guardan ${a.retencion_dias} días.`
       : 'La auditoría del panel está desactivada ([registro] auditoria en config.ini).';
+  }
+  if (connTab === 'mapa' && isMapLive()) {
+    return `Conexiones abiertas ahora mismo, cada ${MAP_LIVE_MS / 1000} s; las que se están cerrando salen atenuadas. ` +
+      'Las que empiezan y acaban entre dos lecturas pueden no aparecer.';
   }
   const capped = c.conexiones.length >= CONN_LIMIT ? ` Solo se muestran las ${CONN_LIMIT} más recientes.` : '';
   return c.activo

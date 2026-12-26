@@ -100,6 +100,7 @@ def test_los_avisos_salen_escapados_y_marcan_los_no_entregados():
     assert "<img" not in html and "ev-bad" not in html
     assert "No se pudo entregar" in evaluar("alertHtml(dato)", {**aviso, "entregados": 0})
     assert "1 de 2" in evaluar("alertHtml(dato)", {**aviso, "destinatarios": 2})
+    assert "Crítico" in evaluar("alertHtml(dato)", {**aviso, "criticidad": "critico"})
 
 
 def contenedor(**cambios: object) -> dict:
@@ -112,9 +113,12 @@ SERVIDOR = {"cpu_pct": 5, "mem_pct": 50, "disk_pct": 7, "cpu_temp": 44, "temp_wa
 @pytest.mark.parametrize("cambios, servidor, niveles", [
     ({}, {}, []),
     ({"status": "exited", "finalizado": True}, {}, []),
-    ({"status": "exited"}, {}, ["crit"]),
+    ({"status": "exited"}, {}, []),
+    ({"status": "created"}, {}, []),
+    ({"status": "exited", "error_salida": 1}, {}, ["crit"]),
+    ({"status": "restarting"}, {}, ["crit"]),
     ({"health": "unhealthy"}, {}, ["crit"]),
-    ({"status": "paused"}, {"disk_pct": 96}, ["crit", "warn"]),
+    ({"status": "paused"}, {"disk_pct": 96}, ["crit"]),
     ({"imagen_nueva": True}, {"cpu_temp": 80}, ["warn", "info"]),
     ({}, {"cpu_temp": None}, []),
 ])
@@ -129,5 +133,94 @@ def test_una_version_nueva_no_es_un_problema():
 
 
 def test_inicio_escapa_los_nombres():
-    malo = contenedor(name=MALO, project=MALO, status="exited")
+    malo = contenedor(name=MALO, project=MALO, status="exited", error_salida=1)
     assert "<img" not in evaluar("homeIssuesHtml(homeIssues(dato, null)) + homeStacksHtml(dato)", [malo])
+
+
+def test_la_grafica_de_inicio_distingue_parado_de_sin_medir():
+    series = [{"pasoSegundos": 300, "puntos": [[0, 0, 0, 50], [300, 0, 0, 60], [900, 0, 0, 70]]},
+              {"pasoSegundos": 300, "puntos": [[300, 0, 0, 10], [900, 0, 0, 20]]}]
+    assert evaluar("homeChartData(dato, 3)", series) == {
+        "times": [0, 300, 600, 900], "values": [[50, 60, None, 70], [0, 10, None, 20]]}
+    assert evaluar("homeChartData(dato, 3)", [{"pasoSegundos": 0, "puntos": []}]) == {"times": [], "values": [[]]}
+
+
+def test_la_grafica_de_inicio_no_cambia_de_color_a_los_que_siguen():
+    slots = evaluar("[...homeSlots(['c', 'nuevo', 'a'], new Map([['a', 0], ['b', 1], ['c', 2]]))]")
+    assert dict(slots) == {"a": 0, "c": 2, "nuevo": 1}
+
+
+def linea(texto: str, **cambios: object) -> dict:
+    return {"name": "web", "bad": False, "at": "2026-12-25T12:00:00.000000000Z", "text": texto, **cambios}
+
+
+def test_los_registros_resaltan_lo_buscado_sin_romper_el_escape():
+    html = evaluar("feedLineHtml(dato, 'a')", linea(f"a & {MALO}", name=MALO))
+    assert "<img" not in html
+    assert "<mark>a</mark> &amp; &lt;img" in html
+    assert "<mark>(x</mark>" in evaluar("feedLineHtml(dato, '(X')", linea("f(x)"))
+
+
+def test_los_registros_separan_los_dias():
+    lineas = [linea("1"), linea("2"), linea("3", at="2026-12-27T12:00:00.000000000Z")]
+    assert evaluar("feedLinesHtml(dato).split('logs-day').length - 1", lineas) == 2
+    # Al añadir líneas del último día pintado no se repite su separador.
+    assert "logs-day" not in evaluar("feedLinesHtml(dato, '', feedDay(dato[0].at))", lineas[:2])
+
+
+def test_los_registros_quitan_los_colores_de_terminal():
+    dato = {"contenedor": "web", "fallo": False, "texto": "2026-12-25T12:00:00Z \x1b[1;32mINFO\x1b[0m listo"}
+    assert evaluar("feedLine(dato).text", dato) == "INFO listo"
+
+
+def test_el_selector_de_registros_agrupa_y_marca_los_grupos_a_medias():
+    dato = [contenedor(name="web", project="tienda"), contenedor(name="db", project="tienda"),
+            contenedor(name="solo", project="solo"), contenedor(name=MALO, project=MALO)]
+    html = evaluar("(feed.selected.add('web'), rebuildGroupTitles(), feedPickerHtml(dato))", dato)
+    assert "<img" not in html
+    assert html.count("data-group=") == 1 and "data-partial" in html and "1/2" in html
+
+
+def test_los_registros_no_repiten_color_mientras_quedan_libres():
+    assert evaluar("[...'abcdefgh'].map(feedColor)") == list(range(8))
+    assert evaluar("([...'abcdefgh'].forEach(feedColor), feed.colors.delete('c'), feedColor('nuevo'))") == 2
+
+
+def carpetasDe(nombre: str, proyecto: str | None, *rutas: str) -> dict:
+    return {"nombre": nombre, "proyecto": proyecto,
+            "carpetas": [{"ruta": r, "tipo": "volume", "origen": "v", "escritura": True} for r in rutas]}
+
+
+def test_las_copias_agrupan_los_contenedores_por_proyecto():
+    dato = [carpetasDe("bot", "bot", "/data"), carpetasDe("dm", "dockermanager", "/data"),
+            carpetasDe("dm-caddy", "dockermanager", "/config"), carpetasDe("web-1", None), carpetasDe("web-2", None)]
+    grupos = evaluar("copyGroups(dato).map(g => [g.title, g.items.map(c => c.nombre)])", dato)
+    assert grupos == [["dockermanager", ["dm", "dm-caddy"]], ["web", ["web-1", "web-2"]], ["bot", ["bot"]]]
+    html = evaluar("copyGroups(dato).map(copyGroupHtml)", dato)
+    assert html[0].count('class="copy-item"') == 2 and "toggleCopyGroup" in html[0]
+    assert "toggleCopyGroup" not in html[1]
+    assert "copy-group" not in html[2]
+
+
+def test_todo_el_proyecto_marca_y_desmarca_sus_carpetas():
+    dato = [carpetasDe("dm", "dm", "/data", "/app"), carpetasDe("dm-caddy", "dm", "/config"), carpetasDe("bot", "bot", "/data")]
+    preparar = "renderCopyList = () => {}; copyState.containers = dato; copyPaths('dm').add('/data'); toggleCopyGroup('grp:dm');"
+    assert evaluar(f"{preparar} copySelection()", dato) == [
+        {"contenedor": "dm", "rutas": ["/data", "/app"]}, {"contenedor": "dm-caddy", "rutas": ["/config"]}]
+    assert evaluar(f"{preparar} toggleCopyGroup('grp:dm'); copySelection()", dato) == []
+
+
+def test_los_nombres_del_bloque_de_copias_salen_escapados():
+    dato = [carpetasDe(MALO, MALO, MALO), carpetasDe("otro", MALO)]
+    assert "<img" not in evaluar("copyGroups(dato).map(copyGroupHtml).join('')", dato)
+
+
+@pytest.mark.parametrize("nuevo, esperado", [(1.2, "abcde"), (30, "nabcd")])
+def test_la_grafica_de_cpu_no_baila_por_diferencias_minimas(nuevo, esperado):
+    usos = {"a": 9, "b": 8, "c": 7, "d": 6, "e": 0.5, "n": nuevo}
+    dato = {"contenedores": [contenedor(id=n, name=n) for n in usos], "usos": usos}
+    assert evaluar("""(() => {
+      Object.entries(dato.usos).forEach(([id, cpu]) => miniStats.set(id, { cpu }));
+      homeSlots(['a', 'b', 'c', 'd', 'e'], homeCharts.cpu.slots);
+      return homePick(dato.contenedores, homeCharts.cpu).map(c => c.name).join('');
+    })()""", dato) == esperado

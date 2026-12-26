@@ -2,12 +2,14 @@
 
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import avisos  # noqa: E402
+from telegrama import textoPlano  # noqa: E402
 
 
 class Reloj:
@@ -214,3 +216,44 @@ def test_un_fallo_en_una_comprobacion_no_para_las_demas():
     vigilancia.comprobarPeriodicamente("actualizaciones", lambda: [("k", "texto")])
     vigilancia.ejecutarComprobaciones()
     assert emitidos == [("actualizaciones", "k")]
+
+
+# ── Criticidad ────────────────────────────────────────────────────────────────
+def test_criticidad_de_los_avisos_de_contenedores(procesador):
+    def nivel(aviso):
+        return avisos.criticidad(textoPlano(aviso[1]))
+
+    assert nivel(procesador.procesar(evento("die", exitCode="1"))) == "error"
+    assert nivel(procesador.procesar(evento("health_status: unhealthy"))) == "error"
+    assert nivel(procesador.procesar(evento("oom", idContenedor="otro"))) == "critico"
+    procesador.procesar(evento("die", exitCode="1"))
+    assert nivel(procesador.procesar(evento("die", exitCode="1"))) == "critico"
+
+
+def test_criticidad_de_los_avisos_de_recursos_y_seguridad():
+    recursos = avisos.VigilanteRecursos(iter([95, 40]).__next__, iter([95, 40]).__next__, 90, 90)
+    niveles = [avisos.criticidad(textoPlano(texto)) for _ in range(2) for _, texto in recursos.comprobar()]
+    assert niveles == ["critico", "error", "info", "info"]
+    for texto, nivel in ((avisos.textoLogin("ip"), "info"), (avisos.textoArranque("1", "pc"), "info"),
+                         (avisos.textoBloqueo("ip", 5), "advertencia"),
+                         (avisos.textoCambioPassword("ip"), "advertencia"),
+                         (avisos.textoCambioTelegram("ip"), "advertencia"),
+                         (avisos.textoSegundoFactor("ip", True), "info"),
+                         (avisos.textoSegundoFactor("ip", False), "advertencia")):
+        assert avisos.criticidad(textoPlano(texto)) == nivel
+
+
+def test_la_linea_critica_sale_en_el_aviso_aunque_haya_otras_despues():
+    lineas = ["FATAL: sin disco"] + [f"ERROR: {i}" for i in range(9)]
+    registro = "\n".join(f"2026-01-01T00:00:00Z {linea}" for linea in lineas).encode()
+    api = SimpleNamespace(containers=lambda: [{"Id": "abc", "Names": ["/web"], "State": "running"}],
+                          logs=lambda *_, **__: registro)
+    recibidos = []
+    vigilancia = avisos.Vigilancia(lambda *args: recibidos.append(args), 60)
+    vigilancia.comprobarPeriodicamente(
+        "logs", avisos.VigilanteLogs(lambda: SimpleNamespace(api=api), lambda _: []).comprobar)
+    vigilancia.ejecutarComprobaciones()
+    categoria, texto, _, _, criticidad = recibidos[0]
+    assert (categoria, criticidad) == ("logs", "critico")
+    assert "10 líneas" in texto and "FATAL: sin disco" in texto and "ERROR: 8" in texto
+    assert avisos.criticidad(textoPlano(texto)) == "critico"

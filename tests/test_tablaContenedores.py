@@ -67,20 +67,32 @@ def test_un_grupo_solo_con_finalizados_sale_en_gris():
     assert evaluar("groupStateHtml(data.containers)", [PERMISOS]) == '<span class="status-dot s-other">1 finalizado</span>'
 
 
-def test_el_detenido_de_verdad_sigue_contando():
+def test_el_detenido_cuenta_pero_no_es_un_error():
     html = evaluar("groupStateHtml(data.containers)", [WEB, contenedor("db", "tienda", "exited")])
-    assert "s-paused" in html and "1/2 corriendo" in html
+    assert "s-running" in html and "1/2 corriendo" in html and "con fallos" not in html
 
 
 @pytest.mark.parametrize("entrada, clase, texto, filtro", [
     (PERMISOS, "s-other", "Finalizado", "finished"),
-    (contenedor("db", "tienda", "exited"), "s-exited", "Detenido", "stopped"),
+    (contenedor("db", "tienda", "exited"), "s-other", "Detenido", "stopped"),
+    (contenedor("db", "tienda", "exited", error_salida=1), "s-exited", "Error (1)", "stopped"),
     (contenedor("db", "tienda", "paused"), "s-paused", "Pausado", "stopped"),
     (WEB, "s-running", "Corriendo", "running"),
 ])
 def test_fila_segun_el_estado(entrada, clase, texto, filtro):
     html = evaluar("containerRow(data.containers[0])", [entrada])
     assert f'class="status-dot {clase}">{texto}<' in html and f'data-state="{filtro}"' in html
+
+
+@pytest.mark.parametrize("estado, puertos, esperado, ausente", [
+    ("running", {"80/tcp": ["8080"], "2019/tcp": []}, "8080&#8594;80</a>", "2019"),
+    ("running", {"3000/tcp": [], "53/udp": []}, ">53/udp</span><span", "port-link"),
+    ("exited", {"80/tcp": ["8080"]}, "8080&#8594;80</span>", "port-link"),
+    ("running", {}, "Sin puertos", "port-tag"),
+])
+def test_puertos_en_todas_las_filas(estado, puertos, esperado, ausente):
+    html = evaluar("containerRow(data.containers[0])", [contenedor("web", "tienda", estado, ports=puertos)])
+    assert esperado in html and ausente not in html
 
 
 @pytest.mark.parametrize("orden, esperado", [
@@ -148,7 +160,8 @@ def test_filtrando_se_abren_los_grupos_plegados():
 
 @pytest.mark.parametrize("entradas, nivel", [
     ([WEB, DB], "ok"), ([WEB, PERMISOS], "ok"), ([PERMISOS], "off"),
-    ([WEB, contenedor("db", "tienda", "exited")], "warn"), ([contenedor("db", "tienda", "exited")], "bad"),
+    ([WEB, contenedor("db", "tienda", "exited")], "ok"), ([contenedor("db", "tienda", "exited")], "off"),
+    ([WEB, contenedor("db", "tienda", "exited", error_salida=1)], "bad"),
     ([WEB, contenedor("db", "tienda", health="unhealthy")], "bad"),
 ])
 def test_color_del_grupo(entradas, nivel):

@@ -61,6 +61,9 @@ maxCaracteresLinea = 300
 
 categoriasValidas = frozenset({"sistema", "contenedores", "seguridad", "actualizaciones", "recursos", "logs", "copias"})
 
+# Lo primero del mensaje, para que se vea en la notificación del móvil.
+marcasCriticidad = {"critico": "🔴 Crítico", "error": "🟠 Error", "advertencia": "🟡 Advertencia", "info": "🔵 Info"}
+
 Boton = tuple[str, str]  # (texto, dato que devuelve Telegram al pulsarlo; 64 bytes como máximo)
 Teclado = list[list[Boton]]  # filas de botones
 
@@ -72,6 +75,7 @@ class AvisoEnviado(NamedTuple):
     texto: str  # sin etiquetas HTML
     entregados: int
     destinatarios: int
+    criticidad: str = ""  # vacía si se deduce del texto (ver avisos.criticidad)
 
 
 class Respuesta(NamedTuple):
@@ -453,7 +457,7 @@ class Notificador:
         self._hilo: threading.Thread | None = None
 
     def notificar(self, texto: str, clave: str | None = None, teclado: Teclado | None = None,
-                  categoria: str = "") -> bool:
+                  categoria: str = "", criticidad: str = "") -> bool:
         """Encola un aviso sin bloquear.
 
         Args:
@@ -461,6 +465,7 @@ class Notificador:
             clave: Identifica avisos equivalentes para no repetirlos; por defecto el propio texto.
             teclado: Botones que acompañan al aviso.
             categoria: Con la que se guarda en el historial.
+            criticidad: Encabeza el mensaje y se guarda en el historial. Vacía, el mensaje no la muestra.
 
         Returns:
             True si se encoló; False si era un duplicado o la cola estaba llena.
@@ -472,7 +477,7 @@ class Notificador:
             if clave in self._recientes:
                 return False
             try:
-                self._cola.put_nowait((categoria, texto, teclado) if teclado else (categoria, texto))
+                self._cola.put_nowait((categoria, criticidad, texto, teclado) if teclado else (categoria, criticidad, texto))
             except queue.Full:
                 self._descartados += 1
                 return False
@@ -489,15 +494,19 @@ class Notificador:
             True si había un aviso; False si la cola seguía vacía.
         """
         try:
-            categoria, texto, *extra = self._cola.get(timeout=espera)
+            categoria, criticidad, texto, *extra = self._cola.get(timeout=espera)
         except queue.Empty:
             return False
         with self._cerrojo:
             descartados, self._descartados = self._descartados, 0
         if descartados:
             texto += f"\n\n<i>{descartados} avisos descartados por exceso de mensajes.</i>"
-        entregados = sum([self._enviarA(chatId, texto, *extra) for chatId in self._destinatarios])
-        self._anotar(AvisoEnviado(categoria, textoPlano(recortar(texto)), entregados, len(self._destinatarios)))
+        # En el historial va aparte: el panel la enseña a su manera.
+        marca = marcasCriticidad.get(criticidad)
+        mensaje = f"{marca} · {texto}" if marca else texto
+        entregados = sum([self._enviarA(chatId, mensaje, *extra) for chatId in self._destinatarios])
+        self._anotar(AvisoEnviado(categoria, textoPlano(recortar(texto)), entregados, len(self._destinatarios),
+                                  criticidad))
         return True
 
     def _anotar(self, aviso: AvisoEnviado) -> None:
@@ -848,7 +857,8 @@ class ServicioTelegram:
         """Indica si una categoría de avisos está activada."""
         return categoria in self._categorias
 
-    def avisar(self, categoria: str, texto: str, clave: str | None = None, teclado: Teclado | None = None) -> bool:
+    def avisar(self, categoria: str, texto: str, clave: str | None = None, teclado: Teclado | None = None,
+               criticidad: str = "") -> bool:
         """Encola un aviso si su categoría está activada.
 
         Args:
@@ -856,13 +866,14 @@ class ServicioTelegram:
             texto: Mensaje HTML con los valores dinámicos escapados.
             clave: Clave de deduplicación (ver ``Notificador.notificar``).
             teclado: Botones que acompañan al aviso.
+            criticidad: Ver ``Notificador.notificar``.
 
         Returns:
             True si se encoló.
         """
         if not self.acepta(categoria):
             return False
-        return self._notificador.notificar(texto, clave, teclado, categoria)
+        return self._notificador.notificar(texto, clave, teclado, categoria, criticidad)
 
     def enviarPrueba(self, texto: str) -> bool:
         """Encola un mensaje de prueba sin filtrar por categoría.
@@ -878,9 +889,9 @@ class ServicioTelegram:
         """
         return self._notificador.notificar(texto, categoria="prueba")
 
-    def notificarSiempre(self, texto: str, clave: str | None = None) -> bool:
+    def notificarSiempre(self, texto: str, clave: str | None = None, criticidad: str = "") -> bool:
         """Encola un aviso sin filtrar por categoría (cambios de la propia configuración)."""
-        return self._notificador.notificar(texto, clave, categoria="seguridad")
+        return self._notificador.notificar(texto, clave, categoria="seguridad", criticidad=criticidad)
 
     def iniciar(self, anterior: "ServicioTelegram | None" = None) -> None:
         """Arranca los hilos de envío y recepción.

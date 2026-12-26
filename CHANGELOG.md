@@ -3,6 +3,27 @@
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 `docker-update.sh` imprime la primera sección al actualizar.
 
+## [1.10.0] - 2026-12-26
+
+### Cambiado
+- En **Copias**, los contenedores del mismo proyecto salen juntos en un bloque, con un botón **Todo el proyecto** que marca todas sus carpetas.
+- El aviso de errores en los logs incluye siempre una línea crítica si la hay, aunque no esté entre las cinco últimas.
+- **Registros** se ha rediseñado: los contenedores se eligen en una lista agrupada por stack, con su estado y sus líneas de error, y la consola ocupa el resto de la ventana. Resalta lo buscado, separa los días y marca las líneas de error. Al subir a leer deja de seguir el final y un botón dice cuántas líneas nuevas hay, así que desaparece la casilla **Auto-scroll**. La selección se recuerda en el navegador y muchas líneas seguidas ya no bloquean la página.
+- En **Inicio**, **Mayor uso de CPU** y **Mayor uso de RAM** son ahora gráficas con la evolución de los cinco contenedores que más usan, en la última hora, 24 horas o 7 días. Sin histórico de consumo se siguen viendo las barras.
+- Un contenedor **detenido o pausado ya no se trata como un error**: el detenido sale en gris, el pausado conserva su etiqueta ámbar y ninguno aparece en **Requiere atención**, ni pone en rojo o ámbar su stack, ni lanza la notificación del navegador. Solo avisan los que terminaron con error (con su código de salida), se quedaron sin memoria, se reinician sin parar o no superan su comprobación de salud. La pestaña **Con fallos** los incluye a todos.
+- La columna **Puertos** dice algo en todas las filas: si un contenedor no publica ninguno, salen en gris sus puertos internos, y si no declara ninguno, «Sin puertos». Los detenidos enseñan los que publicarán al iniciarse.
+- `GET /api/containers` añade `error_salida` con el código de los que terminaron con error, e incluye en `ports` los puertos internos, con la lista vacía.
+- En **Proyectos**, un proyecto con solo parte de sus contenedores en marcha sale en verde y uno detenido, en gris. Antes salían en ámbar y en rojo.
+- La versión de la cabecera se muestra sin la «v»: `1.10.0`.
+- Las releases de GitHub incluyen `SHA256SUMS`, para comprobar la descarga, y el comando `docker pull` de su imagen. El CI las deja en borrador y se publican tras revisarlas.
+
+### Añadido
+- **Mapa de conexiones en vivo y a pantalla completa**, en **Conexiones › Mapa**. **En vivo** dibuja las conexiones abiertas ahora, cada 2 segundos: puntos que avanzan hacia quien las recibe, líneas más gruesas cuantas más hay, un destello en las nuevas y atenuadas las que se cierran. La vista general enseña también Internet y la red local, y el panel lateral, los últimos cambios. **Pantalla completa** lo activa y, al salir, deja el mapa como estaba.
+- **Criticidad** en la vista **Avisos**: cada aviso lleva su nivel (crítico, error, advertencia o info) y se puede filtrar por él. La de los errores en los logs se deduce del nivel que declaran y de lo que dicen: un corte de red que se reintenta es una advertencia; quedarse sin disco, crítico. Los avisos ya guardados también la llevan. Los mensajes de **Telegram** empiezan por ella, con un color: 🔴 crítico, 🟠 error, 🟡 advertencia y 🔵 info. `GET /api/avisos` añade `criticidad`.
+
+### Corregido
+- **Registros** ya no enseña los códigos de color de la terminal como texto suelto (`[32m`).
+
 ## [1.9.0] - 2026-12-23
 
 ### Añadido

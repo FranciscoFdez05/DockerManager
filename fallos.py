@@ -21,9 +21,14 @@ maxLineasFallo = 500
 
 nivelesFallo = frozenset({"error", "err", "critical", "crit", "fatal", "panic", "alert", "emerg", "emergency",
                           "severe"})
+nivelesCriticos = frozenset({"critical", "crit", "fatal", "panic", "alert", "emerg", "emergency"})
 nivelesNormales = frozenset({"trace", "debug", "info", "notice", "warn", "warning"})
 # Pino y Bunyan escriben el nivel como número: 50 es error y 60 fatal.
 nivelNumericoFallo = 50
+nivelNumericoCritico = 60
+
+# Criticidad de un aviso, de más a menos grave.
+critico, error, advertencia, info = criticidades = ("critico", "error", "advertencia", "info")
 
 _alternativas = "|".join(sorted(nivelesFallo | nivelesNormales, key=len, reverse=True))
 _patronAnsi = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -37,6 +42,18 @@ _patronAcceso = re.compile(r"\bHTTP/\d(?:\.\d)?\"?\s+(?P<codigo>\d{3})\b")
 _patronPalabras = re.compile(
     r"\b(?:error|exception|fatal|panic|failed|failure|traceback|segmentation fault|out of memory"
     r"|connection refused|permission denied)\b|\b\w+(?:Error|Exception)\b", re.IGNORECASE)
+# El servicio no puede seguir o puede perder datos.
+_patronCritico = re.compile(
+    r"\b(?:out of memory|cannot allocate memory|no space left on device|read-only file system|disk full"
+    r"|segmentation fault|segfault|core dumped|database (?:disk image )?is (?:malformed|corrupt(?:ed)?)"
+    r"|panic|fatal)\b|\bMemoryError\b", re.IGNORECASE)
+# Cortes que suelen arreglarse solos.
+_patronPasajero = re.compile(
+    r"\b(?:connection (?:was )?reset|connection aborted|broken pipe|server disconnected|time(?:d)?[ -]?out"
+    r"|bad gateway|service unavailable|gateway time-?out|too many requests"
+    r"|temporary failure|temporarily unavailable)\b|\b\w*Timeout(?:Error|Exception)?\b", re.IGNORECASE)
+_patronReintento = re.compile(r"\b(?:reintent\w+|retry(?:ing)?)\b", re.IGNORECASE)
+_patronEnlaceTraza = re.compile(r"^(?:During handling of the above exception|The above exception was the direct cause)")
 _patronTraza = re.compile(r"^\s*(?:\w[\w ]*\+ )?(?:Exception Group )?Traceback \(most recent call last\)")
 
 
@@ -89,6 +106,49 @@ def esFallo(mensaje: str) -> bool:
     if declarado:
         return declarado[declarado.lastgroup].lower() in nivelesFallo
     return _patronPalabras.search(mensaje) is not None
+
+
+def _criticidadLinea(mensaje: str) -> str:
+    """Criticidad de una línea de fallo: manda el nivel que declara; si no, lo que dice."""
+    if mensaje.startswith("{"):
+        # Del JSON solo cuenta el nivel: el resto puede llevar cualquier cosa, como la URL pedida.
+        nivel = _nivelJson(mensaje)
+        grave = nivel >= nivelNumericoCritico if isinstance(nivel, int) else nivel in nivelesCriticos
+        return critico if grave else error
+    if _patronAcceso.search(mensaje):
+        return error
+    declarado = _patronNivel.search(mensaje)
+    if declarado and declarado[declarado.lastgroup].lower() in nivelesCriticos:
+        return critico
+    if _patronCritico.search(mensaje):
+        return critico
+    if _patronReintento.search(mensaje) or (not declarado and _patronPasajero.search(mensaje)):
+        return advertencia
+    return error
+
+
+def criticidad(lineas: Iterable[str]) -> str:
+    """Criticidad de un conjunto de líneas de fallo: la de la más grave.
+
+    Es una heurística, como ``esFallo``. De una traza de Python cuenta solo la
+    línea de la excepción: el resto es código y no dice lo grave que es.
+
+    Args:
+        lineas: Líneas de fallo, sin la marca de tiempo de Docker.
+
+    Returns:
+        ``critico``, ``error`` o ``advertencia``; ``error`` si no hay de qué deducirla.
+
+    Example:
+        >>> criticidad(["FATAL: no space left on device"])
+        'critico'
+        >>> criticidad(["Connection reset by peer. Reintento en 5 s"])
+        'advertencia'
+    """
+    niveles = [_criticidadLinea(linea) for linea in lineas
+               if linea.strip() and not linea[0].isspace()
+               and not _patronTraza.match(linea) and not _patronEnlaceTraza.match(linea)]
+    return min(niveles, key=criticidades.index, default=error)
 
 
 def marcarFallos(lineas: Iterable[str]) -> Iterator[tuple[str, bool]]:

@@ -38,7 +38,7 @@ class DockerFalso:
             {"Id": n.ljust(64, "0"), "Names": [f"/{n}"], "Image": "img", "State": "running", "Status": "Up",
              "Labels": {"com.docker.compose.project": "dockermanager"}}
             for n in self.porNombre
-        ])
+        ], inspect_container=lambda ident: {})
         self.containers = SimpleNamespace(
             get=lambda ident: self.porNombre[ident],
             list=lambda all=True, filters=None: [self.porNombre[PROTEGIDO], self.porNombre["dockermanager"]],

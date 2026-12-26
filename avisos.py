@@ -27,9 +27,9 @@ from telegrama import Comandos, Respuesta, Teclado, bloquePre, escapar
 
 logger = logging.getLogger(__name__)
 
-Avisar = Callable[..., object]  # avisar(categoria, texto, clave[, teclado])
+Avisar = Callable[..., object]  # avisar(categoria, texto, clave[, teclado[, criticidad]])
 Aviso = tuple[str, str]  # (clave de deduplicación, texto)
-AvisoConBotones = tuple[str, str, Teclado]
+AvisoDeLogs = tuple[str, str, Teclado, str]  # con la criticidad al final
 
 # Un «die» a menos de esto de un «kill»/«stop» es una parada pedida (docker
 # stop, restart, compose down): no es una caída.
@@ -43,6 +43,43 @@ esperaAvisoLogsSegundos = 1800.0
 # Con ``since`` a secas Docker recorre el log entero, que puede ocupar gigas.
 maxLineasLogsPorPasada = 500
 lineasErrorPorAviso = 5
+tituloLogs = "Errores en los logs"
+
+# Criticidad de cada aviso según su título. Los que no están son informativos;
+# la de los errores en los logs depende de sus líneas.
+_criticidadPorTitulo = {
+    "Contenedor sin memoria (OOM)": fallos.critico,
+    "Bucle de reinicios": fallos.critico,
+    "Temperatura crítica": fallos.critico,
+    "Contenedor caído": fallos.error,
+    "Contenedor unhealthy": fallos.error,
+    "Disco casi lleno": fallos.error,
+    "La actualización ha fallado": fallos.error,
+    "Ha fallado una copia programada": fallos.error,
+    "Memoria alta": fallos.advertencia,
+    "CPU alta": fallos.advertencia,
+    "IP bloqueada": fallos.advertencia,
+    "Contraseña cambiada": fallos.advertencia,
+    "Verificación en dos pasos desactivada": fallos.advertencia,
+    "Configuración de Telegram cambiada": fallos.advertencia,
+}
+
+
+def criticidad(texto: str) -> str:
+    """Criticidad de un aviso a partir de su texto sin formato.
+
+    Sirve también para los guardados antes de que existiera la criticidad.
+
+    Args:
+        texto: Texto del aviso, con el título en la primera línea.
+
+    Returns:
+        Una de ``fallos.criticidades``.
+    """
+    titulo, *lineas = texto.split("\n")
+    if titulo == tituloLogs:
+        return fallos.criticidad(lineas[1:])  # la primera dice el contenedor y cuántas son
+    return _criticidadPorTitulo.get(titulo, fallos.info)
 
 
 # ── Contenedores ──────────────────────────────────────────────────────────────
@@ -148,10 +185,34 @@ class _ErroresPendientes:
     """Errores de un contenedor vistos desde su último aviso."""
 
     def __init__(self) -> None:
-        self.total = 0
-        self.ultimos: deque[str] = deque(maxlen=lineasErrorPorAviso)
         self.avisadoEn = float("-inf")
         self.falloRegistrado = False
+        self.vaciar()
+
+    def vaciar(self) -> None:
+        """Olvida los errores ya avisados."""
+        self.total = 0
+        self.ultimos: deque[str] = deque(maxlen=lineasErrorPorAviso)
+        self.criticidad = ""
+        self.lineaCritica = ""
+
+    def anotar(self, lineas: list[str]) -> None:
+        """Suma los errores de una pasada, sin la marca de tiempo de Docker."""
+        if not lineas:
+            return
+        self.total += len(lineas)
+        self.ultimos.extend(lineas)
+        nueva = fallos.criticidad(lineas)
+        self.criticidad = min(self.criticidad or nueva, nueva, key=fallos.criticidades.index)
+        if nueva == fallos.critico:
+            self.lineaCritica = next(l for l in reversed(lineas) if fallos.criticidad([l]) == fallos.critico)
+
+    def lineasAviso(self) -> list[str]:
+        """Las últimas líneas; si la crítica ya no está entre ellas, ocupa el sitio de la primera."""
+        lineas = list(self.ultimos)
+        if self.lineaCritica and self.lineaCritica not in lineas:
+            lineas[0] = self.lineaCritica
+        return lineas
 
 
 class VigilanteLogs:
@@ -177,7 +238,7 @@ class VigilanteLogs:
         self._ultimaPasada = reloj()
         self._pendientes: dict[str, _ErroresPendientes] = {}
 
-    def comprobar(self) -> list[AvisoConBotones]:
+    def comprobar(self) -> list[AvisoDeLogs]:
         """Lee los logs nuevos y devuelve los avisos que tocan."""
         inicio = self._reloj()
         api = self._obtenerCliente().api
@@ -185,14 +246,13 @@ class VigilanteLogs:
                     for c in api.containers() if c.get("State") == "running"}
         # Acota la memoria: fuera los que ya no están.
         self._pendientes = {i: p for i, p in self._pendientes.items() if i in enMarcha}
-        avisos: list[AvisoConBotones] = []
+        avisos: list[AvisoDeLogs] = []
         for idContenedor, nombre in enMarcha.items():
             pendientes = self._pendientes.setdefault(idContenedor, _ErroresPendientes())
             self._leer(api, idContenedor, nombre, pendientes)
             if pendientes.total and inicio - pendientes.avisadoEn >= self._espera:
                 avisos.append(self._aviso(idContenedor, nombre, pendientes))
-                pendientes.total = 0
-                pendientes.ultimos.clear()
+                pendientes.vaciar()
                 pendientes.avisadoEn = inicio
         self._ultimaPasada = inicio
         return avisos
@@ -209,17 +269,15 @@ class VigilanteLogs:
                 pendientes.falloRegistrado = True
             return
         pendientes.falloRegistrado = False
-        for linea in fallos.filtrarFallos(texto.split("\n")):
-            pendientes.total += 1
-            # Sin la marca de tiempo de Docker, que en el móvil ocupa media línea.
-            pendientes.ultimos.append(linea.partition(" ")[2])
+        # Sin la marca de tiempo de Docker, que en el móvil ocupa media línea.
+        pendientes.anotar([linea.partition(" ")[2] for linea in fallos.filtrarFallos(texto.split("\n"))])
 
-    def _aviso(self, idContenedor: str, nombre: str, pendientes: _ErroresPendientes) -> AvisoConBotones:
+    def _aviso(self, idContenedor: str, nombre: str, pendientes: _ErroresPendientes) -> AvisoDeLogs:
         cantidad = "1 línea" if pendientes.total == 1 else f"{pendientes.total} líneas"
         return (f"logs:{idContenedor}",
-                f"<b>Errores en los logs</b>\n<code>{escapar(nombre)}</code>: {cantidad} de error.\n"
-                f"{bloquePre(list(pendientes.ultimos), limite=1500)}",
-                self._tecladoAviso(idContenedor))
+                f"<b>{tituloLogs}</b>\n<code>{escapar(nombre)}</code>: {cantidad} de error.\n"
+                f"{bloquePre(pendientes.lineasAviso(), limite=1600)}",
+                self._tecladoAviso(idContenedor), pendientes.criticidad)
 
 
 # ── Recursos del host ─────────────────────────────────────────────────────────
@@ -526,7 +584,7 @@ class Vigilancia:
     """Hilos que alimentan los avisos: eventos de Docker y comprobaciones periódicas.
 
     Args:
-        avisar: ``avisar(categoria, texto, clave)``, con un cuarto argumento si el aviso lleva botones.
+        avisar: ``avisar(categoria, texto, clave)``, con el teclado y la criticidad detrás si los lleva.
         intervalo: Segundos entre comprobaciones periódicas.
         esperaReintento: Segundos antes de reconectar con Docker tras un corte.
     """
@@ -535,7 +593,7 @@ class Vigilancia:
         self._avisar = avisar
         self._intervalo = intervalo
         self._esperaReintento = esperaReintento
-        self._comprobaciones: list[tuple[str, Callable[[], list[Aviso] | list[AvisoConBotones]]]] = []
+        self._comprobaciones: list[tuple[str, Callable[[], list[Aviso] | list[AvisoDeLogs]]]] = []
         self._eventos: tuple[Callable[[], Iterable[dict]], ProcesadorEventosDocker] | None = None
         self._tecladoAviso: Callable[[str], Teclado] | None = None
         self._parada = threading.Event()
@@ -554,7 +612,7 @@ class Vigilancia:
         self._tecladoAviso = tecladoAviso
 
     def comprobarPeriodicamente(self, categoria: str,
-                                comprobar: Callable[[], list[Aviso] | list[AvisoConBotones]]) -> None:
+                                comprobar: Callable[[], list[Aviso] | list[AvisoDeLogs]]) -> None:
         """Registra una comprobación periódica."""
         self._comprobaciones.append((categoria, comprobar))
 
@@ -562,8 +620,8 @@ class Vigilancia:
         """Una pasada de todas las comprobaciones periódicas."""
         for categoria, comprobar in self._comprobaciones:
             try:
-                for clave, texto, *teclado in comprobar():
-                    self._avisar(categoria, texto, clave, *teclado)
+                for clave, texto, *extra in comprobar():
+                    self._avisar(categoria, texto, clave, *extra)
             except Exception:
                 # Un sensor ilegible o GitHub caído no debe parar la vigilancia del resto.
                 logger.exception("Fallo en la comprobación periódica de %s", categoria)

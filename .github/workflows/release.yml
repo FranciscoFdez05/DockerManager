@@ -1,6 +1,7 @@
 # Publica una versión al subir su etiqueta (vX.Y.Z), o al crear la release desde
-# la web con esa etiqueta (márcala como pre-release: aquí pasa a definitiva).
-# La release se crea al final: es lo que miran los servidores para actualizarse.
+# la web con esa etiqueta (márcala como pre-release). La release se crea al final
+# y en borrador: se publica a mano tras revisarla, y es entonces cuando la ven los
+# servidores para actualizarse.
 name: Release
 
 on:
@@ -32,6 +33,18 @@ jobs:
         with:
           persist-credentials: false
 
+      # Lo publicado no se sustituye: ni sus archivos ni su imagen.
+      - name: La versión no está publicada
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          publicada=$(gh release view "$GITHUB_REF_NAME" --json isDraft,isPrerelease \
+            --jq '(.isDraft or .isPrerelease) | not' 2>/dev/null || true)
+          if [ "$publicada" = true ]; then
+            echo "::error::$GITHUB_REF_NAME ya está publicada: sube una versión nueva"; exit 1
+          fi
+
       - name: Preparar las notas y el paquete
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -46,7 +59,9 @@ jobs:
           if ! grep -q '[^[:space:]]' notas.md; then
             echo "::error::El CHANGELOG no tiene la sección [$version]"; exit 1
           fi
+          printf '\n### Imagen de Docker\n\n```bash\ndocker pull %s:%s\n```\n' "$imagen" "$version" >> notas.md
           sh tools/release/empaquetar.sh "$version" "$imagen" dist
+          (cd dist && sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS" && mv "$RUNNER_TEMP/SHA256SUMS" .)
 
       # QEMU: para construir también la de ARM (Raspberry Pi y similares).
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -82,17 +97,17 @@ jobs:
           construir
           subir
 
-      - name: Crear la release
+      - name: Crear la release en borrador
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           # Si ya existe (creada desde la web como pre-release), se completa.
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz --clobber
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
             gh release edit "$GITHUB_REF_NAME" --title "DockerManager $VERSION" --notes-file notas.md \
-              --draft=false --prerelease=false --latest
+              --draft=true --prerelease=false
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --latest \
-              --title "DockerManager $VERSION" --notes-file notas.md dist/*.tar.gz
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+              --title "DockerManager $VERSION" --notes-file notas.md dist/*
           fi

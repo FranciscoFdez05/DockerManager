@@ -45,6 +45,11 @@ class FakeApi:
         self.llamadas += 1
         return RAW_CONTENEDORES
 
+    def inspect_container(self, containerId: str) -> dict:
+        self.inspecciones = getattr(self, "inspecciones", 0) + 1
+        return {"Config": {"ExposedPorts": {"9000/tcp": {}}},
+                "HostConfig": {"PortBindings": {"80/tcp": [{"HostIp": "", "HostPort": "8081"}]}}}
+
 
 class SinInspect:
     def list(self, *args, **kwargs):
@@ -73,6 +78,7 @@ def main():
 @pytest.fixture
 def docker(main, monkeypatch):
     falso = FakeDocker()
+    main._puertosConfigurados.clear()
     monkeypatch.setattr(main, "dockerProveedor", SimpleNamespace(obtener=lambda: falso, cerrar=lambda: None))
     return falso
 
@@ -188,11 +194,15 @@ def test_listado_de_contenedores_en_una_sola_llamada(cliente, docker):
     assert web == {
         "id": "a" * 12, "name": "web", "image": "nginx:1.27", "image_id": "b" * 12,
         "status": "running", "health": "healthy", "project": "tienda", "service": "web",
-        "created": "2023-11-14 22:13:20", "ports": {"80/tcp": ["8080"]}, "volumes": ["datos"],
+        "created": "2023-11-14 22:13:20", "ports": {"80/tcp": ["8080"], "443/tcp": []}, "volumes": ["datos"],
     }
     assert huerfano["image"] == "d" * 12
     assert huerfano["health"] is None
-    assert huerfano["ports"] == {} and huerfano["volumes"] == [] and huerfano["project"] is None
+    # Parado: el listado no trae puertos y se leen una sola vez de su configuración.
+    assert huerfano["ports"] == {"80/tcp": ["8081"], "9000/tcp": []}
+    cliente.get("/api/containers")
+    assert docker.api.inspecciones == 1
+    assert huerfano["volumes"] == [] and huerfano["project"] is None
 
 
 @pytest.mark.parametrize("estado, esperado", [

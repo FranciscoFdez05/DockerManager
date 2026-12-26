@@ -1,6 +1,7 @@
 """Tests de registro.py: agregación, volcado, retención y consultas en SQLite."""
 
 import os
+import sqlite3
 import sys
 import threading
 
@@ -204,3 +205,17 @@ def test_avisos_se_guardan_caducan_y_tienen_tope(reg, reloj):
     filas = reg.consultarAvisos()
     assert [a["texto"] for a in filas] == ["c", "b"]
     assert (filas[0]["categoria"], filas[0]["entregados"], filas[0]["destinatarios"]) == ("recursos", 0, 1)
+
+
+def test_un_registro_sin_criticidad_se_amplia_sin_perder_avisos(tmp_path):
+    ruta = str(tmp_path / "viejo.db")
+    bd = sqlite3.connect(ruta)
+    bd.execute("CREATE TABLE avisos (id INTEGER PRIMARY KEY, momento REAL NOT NULL, categoria TEXT NOT NULL, "
+               "texto TEXT NOT NULL, entregados INTEGER NOT NULL, destinatarios INTEGER NOT NULL)")
+    bd.execute("INSERT INTO avisos VALUES (1, 1, 'logs', 'viejo', 1, 1)")
+    bd.commit()
+    bd.close()
+    registro = RegistroActividad(ruta)
+    registro.registrarAviso(AvisoEnviado("logs", "nuevo", 1, 1, "critico"))
+    assert [(a["texto"], a["criticidad"]) for a in registro.consultarAvisos()] == [("nuevo", "critico"), ("viejo", "")]
+    registro.cerrar()

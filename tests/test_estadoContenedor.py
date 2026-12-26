@@ -81,10 +81,21 @@ def test_el_listado_solo_inspecciona_los_que_salieron_bien(main):
                     "permisos": ("Exited (0) 1 hour ago", "no"),
                     "parado": ("Exited (0) 1 hour ago", "unless-stopped"),
                     "borrado": ("Exited (0) 1 hour ago", None)})
+    main._all_container_infos(SimpleNamespace(api=api), marcarFinalizados=True)
+    api.inspeccionados.clear()  # la primera vez se leen también los puertos de cada uno
     infos = main._all_container_infos(SimpleNamespace(api=api), marcarFinalizados=True)
     assert len(infos) == 5
     assert [c["name"] for c in infos if c.get("finalizado")] == ["permisos"]
-    assert api.inspeccionados == ["permisos", "parado", "borrado"]
+    assert api.inspeccionados == ["permisos", "parado", "borrado", "borrado"]
+
+
+def test_solo_llevan_error_los_que_fallaron(main):
+    estados = {"roto": 1, "sigterm": 143, "ctrlc": 130, "matado": 137, "oom": 137, "bien": 0}
+    api = ApiFalsa({n: (f"Exited ({c}) 1 hour ago", "always") for n, c in estados.items()})
+    inspeccionar = api.inspect_container
+    api.inspect_container = lambda i: {**inspeccionar(i), "State": {"OOMKilled": i == "oom"}}
+    infos = main._all_container_infos(SimpleNamespace(api=api), marcarFinalizados=True)
+    assert {c["name"]: c["error_salida"] for c in infos if "error_salida" in c} == {"roto": 1, "oom": 137}
 
 
 def test_sin_pedirlo_no_se_inspecciona_nada(main):

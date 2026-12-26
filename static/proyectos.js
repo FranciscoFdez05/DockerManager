@@ -40,7 +40,7 @@ async function loadProjects() {
 
 function projectState(p) {
   if (!p.total) return '<span class="status-dot s-other">Sin desplegar</span>';
-  const cls = p.enMarcha === p.total ? 's-running' : p.enMarcha ? 's-paused' : 's-exited';
+  const cls = p.enMarcha ? 's-running' : 's-other';
   return `<span class="status-dot ${cls}">${p.enMarcha} de ${p.total} en marcha</span>`;
 }
 

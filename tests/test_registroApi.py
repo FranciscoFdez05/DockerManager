@@ -180,3 +180,20 @@ def test_avisos_de_telegram(cliente, reg):
     datos = cliente.get("/api/avisos").json()
     assert datos["activo"] is False
     assert [(a["categoria"], a["texto"]) for a in datos["avisos"]] == [("logs", "Error en web")]
+
+
+def test_los_avisos_llevan_criticidad_aunque_no_se_guardara(cliente, reg):
+    configurar(cliente)
+    reg.registrarAviso(AvisoEnviado("logs", "Errores en los logs\nweb: 1 línea de error.\nFATAL: x", 1, 1))
+    reg.registrarAviso(AvisoEnviado("logs", "Errores en los logs\nweb: 9 líneas de error.\nERROR: x", 1, 1, "critico"))
+    reg.registrarAviso(AvisoEnviado("sistema", "Otro", 1, 1))
+    assert [a["criticidad"] for a in cliente.get("/api/avisos").json()["avisos"]] == ["info", "critico", "critico"]
+
+
+def test_avisar_deduce_la_criticidad_si_no_viene(main, monkeypatch):
+    recibidos = []
+    monkeypatch.setattr(main, "_telegram", SimpleNamespace(avisar=lambda *args: recibidos.append(args[-1])))
+    main._avisar("contenedores", "<b>Bucle de reinicios</b>\nweb")
+    main._avisar("sistema", "<b>Otro</b>")
+    main._avisar("logs", "<b>Errores en los logs</b>", criticidad="critico")
+    assert recibidos == ["critico", "info", "critico"]

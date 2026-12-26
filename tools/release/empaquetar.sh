@@ -3,7 +3,7 @@
 # compose, la configuración de ejemplo y los scripts. La aplicación va en la imagen.
 #
 # Uso: sh tools/release/empaquetar.sh VERSION IMAGEN DESTINO
-#      sh tools/release/empaquetar.sh 1.9.0 ghcr.io/franciscofdez05/dockermanager dist
+#      sh tools/release/empaquetar.sh 1.10.0 ghcr.io/franciscofdez05/dockermanager dist
 set -e
 [ $# -eq 3 ] || { echo "Uso: $0 VERSION IMAGEN DESTINO" >&2; exit 1; }
 version=$1

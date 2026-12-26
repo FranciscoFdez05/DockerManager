@@ -6,11 +6,13 @@ const HOME_EVENTS = 8;
 const HOME_TOP = 5;
 const HOME_DISK_WARN = 85;
 const HOME_DISK_CRIT = 95;
-const home = { events: null, eventsError: '', timer: null };
+const home = { events: null, eventsError: '', timer: null, chartTimer: null };
 
 function openHome() {
   closeHome();
   home.timer = setInterval(loadHomeEvents, EVENTS_REFRESH_MS);
+  home.chartTimer = setInterval(loadHomeCharts, HOME_CHART_REFRESH_MS);
+  Object.values(homeCharts).forEach(h => h.series.clear());  // lo de la visita anterior puede ser viejo
   renderHome();
   refreshMiniStats();
   return loadHomeEvents();
@@ -19,9 +21,14 @@ function openHome() {
 function closeHome() {
   clearInterval(home.timer);
   home.timer = null;
+  clearInterval(home.chartTimer);
+  home.chartTimer = null;
+  Object.values(homeCharts).forEach(h => { if (h.chart) { h.chart.destroy(); h.chart = null; } });
 }
 
-function refreshHome() { return Promise.all([loadAll(), loadHostStats(), loadHomeEvents()]); }
+function refreshHome() { return Promise.all([loadAll(), loadHostStats(), loadHomeEvents(), loadHomeCharts()]); }
+
+function loadHomeCharts() { return Promise.all(Object.values(homeCharts).map(h => loadHomeChart(h, true))); }
 
 async function loadHomeEvents() {
   try {
@@ -44,9 +51,8 @@ function homeIssues(containers, host) {
     const args = `'${esc(c.id)}','${esc(c.name)}'`;
     if (c.health === 'unhealthy') add('crit', c.name, 'No supera su comprobación de salud', button('Ver fallos', `openFaults(${args})`));
     else if (c.status === 'restarting') add('crit', c.name, 'Se está reiniciando', button('Ver logs', `openLogs(${args})`));
-    else if (c.status === 'paused') add('warn', c.name, 'Está pausado', button('Reanudar', `action('${esc(c.id)}','unpause')`));
-    else if (c.status !== 'running' && !c.finalizado) {
-      add('crit', c.name, `Está ${(STATUS_LABELS[c.status] || c.status).toLowerCase()}`,
+    else if (hasFault(c)) {
+      add('crit', c.name, c.error_salida != null ? `Terminó con error (código ${c.error_salida})` : 'Docker no pudo eliminarlo del todo',
         button('Ver logs', `openLogs(${args})`) + button('Iniciar', `action('${esc(c.id)}','start')`));
     }
   });
@@ -103,11 +109,173 @@ function homeStacksHtml(containers) {
     `<strong>${esc(groupTitleOf(key))}</strong><span class="home-stack-state">${groupStateHtml(items)}</span></button>`).join('');
 }
 
+function homeTop(containers, metric) {
+  const value = c => miniStats.get(c.id)?.[metric] || 0;
+  return containers.filter(c => c.status === 'running' && value(c) > 0).sort((a, b) => value(b) - value(a)).slice(0, HOME_TOP);
+}
+
 // Barras relativas al que más gasta, como en Actividad.
 function homeTopHtml(containers, metric, text) {
   const value = c => miniStats.get(c.id)?.[metric] || 0;
-  const top = containers.filter(c => c.status === 'running').sort((a, b) => value(b) - value(a)).slice(0, HOME_TOP);
+  const top = homeTop(containers, metric);
   return actBars(top, value, c => c.name, c => text(value(c))) || '<p class="dim">Midiendo...</p>';
+}
+
+// ── Gráficas de CPU y RAM ──
+// Áreas apiladas con el histórico de consumo.py. Sin histórico (desactivado, aún
+// sin datos o sin Chart.js) el panel enseña las barras con el uso actual.
+const HOME_CHART_REFRESH_MS = 60000;
+// Comprobados para daltonismo, en este orden, sobre --surface.
+const HOME_CHART_COLORS = ['#338ced', '#e76624', '#00a888', '#d28e05', '#e24d8b'];
+// `point` es la posición de la media en cada punto del histórico; `scale` pasa a la
+// unidad del eje, para que sus marcas salgan redondas. `margin`: ver homePick.
+const homeChart = options => ({ hours: 24, series: new Map(), slots: new Map(), active: true, error: '', chart: null, key: '', ...options });
+const homeCharts = {
+  cpu: homeChart({ metric: 'cpu', point: 1, scale: 1, margin: 1, text: v => `${v.toFixed(1)}%`, tick: v => `${v.toLocaleString('es')}%` }),
+  mem: homeChart({ metric: 'mem', point: 3, scale: 1024 ** 2, margin: 0, text: v => fmtBytes(v), tick: v => `${v.toLocaleString('es')} MB` }),
+};
+
+// Los que salen en la gráfica. Quien ya está solo cede el sitio a otro que lo supere
+// en más de `margin`: la CPU de los que casi no hacen nada baila en cada lectura.
+function homePick(containers, h) {
+  const value = c => miniStats.get(c.id)?.[h.metric] || 0;
+  const byUse = (a, b) => value(b) - value(a);
+  const kept = containers.filter(c => c.status === 'running' && h.slots.has(c.name)).sort(byUse);
+  const others = homeTop(containers.filter(c => !h.slots.has(c.name)), h.metric);
+  while (others.length && (kept.length < HOME_TOP || value(others[0]) > value(kept[kept.length - 1]) + h.margin)) {
+    if (kept.length >= HOME_TOP) kept.pop();
+    kept.push(others.shift());
+    kept.sort(byUse);
+  }
+  return kept;
+}
+
+function setHomeRange(metric, hours) {
+  const h = homeCharts[metric];
+  h.hours = Number(hours);
+  h.series.clear();
+  return loadHomeChart(h);
+}
+
+// Pide el histórico de los que más usan: solo el que falte, o todos con `all`.
+async function loadHomeChart(h, all = false) {
+  const { hours, series } = h;
+  const wanted = homePick(data.containers, h).filter(c => all || !series.has(c.name));
+  if (!wanted.length) return;
+  // Se apunta antes de pedirlo: renderHome vuelve a pasar por aquí mientras llega.
+  wanted.forEach(c => { if (!series.has(c.name)) series.set(c.name, null); });
+  h.error = '';
+  await Promise.all(wanted.map(async c => {
+    try {
+      const res = await fetch(`/api/containers/${c.id}/consumo?horas=${hours}`);
+      if (!res.ok) throw new Error(await apiError(res));
+      const d = await res.json();
+      if (h.hours !== hours) return;  // cambió el periodo mientras llegaba
+      h.active = d.activo;
+      series.set(c.name, d);
+    } catch (err) {
+      if (h.hours !== hours) return;
+      h.error = err.message;
+      // Vacío y no borrado: se reintenta en la siguiente vuelta, no en cada repintado.
+      if (!series.get(c.name)) series.set(c.name, { puntos: [], pasoSegundos: 0 });
+    }
+  }));
+  renderHomeChart(h);
+}
+
+// El color es del contenedor: lo conserva mientras siga entre los que más usan.
+function homeSlots(names, slots) {
+  [...slots.keys()].forEach(n => { if (!names.includes(n)) slots.delete(n); });
+  names.forEach(n => {
+    if (slots.has(n)) return;
+    const used = [...slots.values()];
+    slots.set(n, HOME_CHART_COLORS.findIndex((_, i) => !used.includes(i)));
+  });
+  return slots;
+}
+
+// Une las series en una sola escala de tiempo. A quien le falta un tramo que otro
+// sí tiene estaba parado (0); si no lo tiene nadie, no se midió (hueco).
+function homeChartData(series, point) {
+  const step = Math.max(0, ...series.map(s => s.pasoSegundos));
+  const maps = series.map(s => new Map(s.puntos.map(p => [p[0], p[point]])));
+  const known = new Set(maps.flatMap(m => [...m.keys()]));
+  const times = [];
+  if (!known.size || !step) return { times, values: maps.map(() => []) };
+  const first = Math.min(...known), last = Math.max(...known);
+  for (let t = first; t <= last; t += step) times.push(t);
+  return { times, values: maps.map(m => times.map(t => (known.has(t) ? m.get(t) ?? 0 : null))) };
+}
+
+function homeLegendHtml(h, top) {
+  return `<div class="home-legend">${top.map(c => `<div title="${esc(c.name)}"><i style="background:${HOME_CHART_COLORS[h.slots.get(c.name)]}"></i>` +
+    `<span>${esc(c.name)}</span><b>${h.text(miniStats.get(c.id)?.[h.metric] || 0)}</b></div>`).join('')}</div>`;
+}
+
+function renderHomeChart(h) {
+  const id = `home-${h.metric}`;
+  if (currentView !== 'inicio') return;
+  const top = homePick(data.containers, h);
+  homeSlots(top.map(c => c.name), h.slots);
+  const order = [...top].sort((a, b) => h.slots.get(a.name) - h.slots.get(b.name));
+  const loading = top.some(c => !h.series.get(c.name));
+  // Mientras llega un periodo nuevo se deja la gráfica anterior: sin parpadeos.
+  if (loading && h.chart) return;
+  const { times, values } = homeChartData(order.map(c => h.series.get(c.name)).filter(Boolean), h.point);
+  const drawable = !loading && times.length > 1 && typeof Chart !== 'undefined';
+  q(`${id}-chart`).classList.toggle('hidden', !drawable);
+  paintHome(id, drawable ? homeLegendHtml(h, top) : homeTopHtml(data.containers, h.metric, h.text));
+  const note = loading || !top.length ? ''
+    : h.error ? `Error al leer el histórico: ${h.error}`
+      : !h.active ? 'El histórico está desactivado ([consumo] historico en config.ini).'
+        : times.length < 2 ? 'La gráfica aparecerá cuando haya datos de este periodo.' : '';
+  q(`${id}-note`).textContent = note;
+  q(`${id}-note`).classList.toggle('hidden', !note);
+  if (drawable) drawHomeChart(h, order, times, values);
+  else if (h.chart) { h.chart.destroy(); h.chart = null; }
+}
+
+function drawHomeChart(h, order, times, values) {
+  const format = h.hours > 24 ? { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' } : { hour: '2-digit', minute: '2-digit' };
+  const chartData = {
+    labels: times.map(t => new Date(t * 1000).toLocaleString('es', format)),
+    datasets: order.map((c, i) => {
+      const color = HOME_CHART_COLORS[h.slots.get(c.name)];
+      return { label: c.name, data: values[i].map(v => (v == null ? null : v / h.scale)), borderColor: color, backgroundColor: `${color}59`,
+        fill: i ? '-1' : 'origin', borderWidth: 2, pointRadius: 0, pointHoverRadius: 4, tension: 0.2 };
+    }),
+  };
+  // renderHome pasa por aquí cada pocos segundos: sin cambios no se toca, para no cerrar el tooltip.
+  const key = JSON.stringify(chartData);
+  if (h.chart && h.key === key) return;
+  h.key = key;
+  if (h.chart) { h.chart.data = chartData; h.chart.update('none'); return; }
+  const text = v => h.text(v * h.scale);
+  h.chart = new Chart(q(`home-${h.metric}-canvas`).getContext('2d'), {
+    type: 'line',
+    data: chartData,
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      animation: { duration: 0 },
+      interaction: { mode: 'index', intersect: false },
+      scales: {
+        x: { ticks: { color: '#8b949e', font: { size: 11 }, maxTicksLimit: 6, maxRotation: 0 }, grid: { display: false } },
+        y: { stacked: true, min: 0, ticks: { color: '#8b949e', font: { size: 11 }, maxTicksLimit: 5, callback: h.tick }, grid: { color: '#21262d' } },
+      },
+      plugins: {
+        legend: { display: false },  // la leyenda, con el uso actual, va debajo en HTML
+        tooltip: {
+          backgroundColor: '#161b22', borderColor: '#30363d', borderWidth: 1,
+          titleColor: '#8b949e', bodyColor: '#c9d1d9', footerColor: '#f0f6fc',
+          itemSort: (a, b) => b.datasetIndex - a.datasetIndex,  // de arriba abajo, como las áreas
+          callbacks: {
+            label: i => ` ${i.dataset.label}: ${text(i.raw)}`,
+            footer: items => `Suma: ${text(items.reduce((sum, i) => sum + i.raw, 0))}`,
+          },
+        },
+      },
+    },
+  });
 }
 
 function homeEventsHtml() {
@@ -145,8 +313,7 @@ function renderHome() {
   paintHome('home-status', homeStatusHtml(issues, list));
   paintHome('home-issues', homeIssuesHtml(issues));
   paintHome('home-stacks', homeStacksHtml(list));
-  paintHome('home-cpu', homeTopHtml(list, 'cpu', v => `${v.toFixed(1)}%`));
-  paintHome('home-mem', homeTopHtml(list, 'mem', fmtBytes));
+  Object.values(homeCharts).forEach(h => { renderHomeChart(h); loadHomeChart(h); });
 }
 
 // Abre Contenedores con ese grupo desplegado y a la vista.
