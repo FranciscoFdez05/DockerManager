@@ -3,7 +3,9 @@
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 `docker-update.sh` imprime la primera sección al actualizar.
 
-## [1.10.0] - 2026-12-26
+## [2.0.0] - 2026-12-26
+
+Mismos cambios que la 1.10.0, publicada unas horas antes: solo cambia el número de versión.
 
 ### Cambiado
 - En **Copias**, los contenedores del mismo proyecto salen juntos en un bloque, con un botón **Todo el proyecto** que marca todas sus carpetas.
@@ -14,7 +16,7 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 - La columna **Puertos** dice algo en todas las filas: si un contenedor no publica ninguno, salen en gris sus puertos internos, y si no declara ninguno, «Sin puertos». Los detenidos enseñan los que publicarán al iniciarse.
 - `GET /api/containers` añade `error_salida` con el código de los que terminaron con error, e incluye en `ports` los puertos internos, con la lista vacía.
 - En **Proyectos**, un proyecto con solo parte de sus contenedores en marcha sale en verde y uno detenido, en gris. Antes salían en ámbar y en rojo.
-- La versión de la cabecera se muestra sin la «v»: `1.10.0`.
+- La versión de la cabecera se muestra sin la «v»: `2.0.0`.
 - Las releases de GitHub incluyen `SHA256SUMS`, para comprobar la descarga, y el comando `docker pull` de su imagen. El CI las deja en borrador y se publican tras revisarlas.
 
 ### Añadido
@@ -23,6 +25,11 @@ El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
 ### Corregido
 - **Registros** ya no enseña los códigos de color de la terminal como texto suelto (`[32m`).
+
+## [1.10.0] - 2026-12-26
+
+### Cambiado
+- Sus cambios son los de la 2.0.0, que la sustituye.
 
 ## [1.9.0] - 2026-12-23
 

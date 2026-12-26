@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-1.10.0-blue" alt="Version"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-2.0.0-blue" alt="Version"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -299,7 +299,7 @@ The script moves to the latest [release](https://github.com/FranciscoFdez05/Dock
 cannot be downloaded, it builds it on the server instead. A repository without releases (a fork, for
 example) follows its branch.
 
-**From the web UI** — click the version badge in the header (`1.10.0`) to open the update
+**From the web UI** — click the version badge in the header (`2.0.0`) to open the update
 dropdown: installed vs. latest published version (the latest GitHub release), **Check versions**
 and **Update now**. A dot appears on the badge when a new version is out. Both buttons open the
 update window, with both versions and the release notes of every version in between, read from the
@@ -338,8 +338,8 @@ docker compose down
 3. Push the tag, with the `v` in front:
 
 ```bash
-git tag v1.10.1
-git push origin v1.10.1
+git tag v2.0.1
+git push origin v2.0.1
 ```
 
 `.github/workflows/release.yml` runs the tests, starts the image, pushes it to `ghcr.io` for amd64 and arm64 and, last, creates the release as a **draft** with the changelog notes, the `.tar.gz` and its `SHA256SUMS`. Servers do not see drafts.
@@ -347,7 +347,7 @@ git push origin v1.10.1
 4. Check the draft and publish it from the website, or with:
 
 ```bash
-gh release edit v1.10.1 --draft=false --latest
+gh release edit v2.0.1 --draft=false --latest
 ```
 
 You can also start from the website by creating a **pre-release** with that new tag: the workflow completes it and leaves it as a draft. It never touches a release that is already published.

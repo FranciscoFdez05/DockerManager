@@ -7,7 +7,7 @@
 <h1 align="center">DockerManager</h1>
 
 <p align="center">
-  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-1.10.0-blue" alt="Versión"></a>
+  <a href="../CHANGELOG.md"><img src="https://img.shields.io/badge/versi%C3%B3n-2.0.0-blue" alt="Versión"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB" alt="Python">
   <img src="https://img.shields.io/badge/FastAPI-0.115-009688" alt="FastAPI">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED" alt="Docker">
@@ -298,7 +298,7 @@ El script pasa a la última [release](https://github.com/FranciscoFdez05/DockerM
 puede descargar, la construye en el servidor. Un repositorio sin releases (un fork, por ejemplo) sigue
 su rama.
 
-**Desde la web** — pulsa la versión de la cabecera (`1.10.0`) y se abre el desplegable de
+**Desde la web** — pulsa la versión de la cabecera (`2.0.0`) y se abre el desplegable de
 actualización: versión instalada y última publicada (la última release de GitHub), **Comprobar
 versiones** y **Actualizar ahora**. Si hay versión nueva, la versión lleva un punto ámbar. Los dos
 botones abren la ventana de actualización, con las dos versiones y las novedades de cada versión
@@ -338,8 +338,8 @@ docker compose down
 3. Sube la etiqueta, con la `v` delante:
 
 ```bash
-git tag v1.10.1
-git push origin v1.10.1
+git tag v2.0.1
+git push origin v2.0.1
 ```
 
 `.github/workflows/release.yml` pasa los tests, arranca la imagen, la sube a `ghcr.io` para amd64 y arm64 y, al final, crea la release **en borrador** con las notas del changelog, el `.tar.gz` y su `SHA256SUMS`. Los servidores no ven los borradores.
@@ -347,7 +347,7 @@ git push origin v1.10.1
 4. Revisa el borrador y publícalo desde la web o con:
 
 ```bash
-gh release edit v1.10.1 --draft=false --latest
+gh release edit v2.0.1 --draft=false --latest
 ```
 
 También puedes empezar desde la web creando una **pre-release** con esa etiqueta nueva: el workflow la completa y la deja en borrador. Nunca toca una release ya publicada.
